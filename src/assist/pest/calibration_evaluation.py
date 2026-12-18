@@ -17,6 +17,9 @@ Data sources (all in the run folder)
 ``<case>.<iter>.obs.csv``    simulated model-equivalent of every observation
 ``<case>.obs+noise.csv``     the noise-sampled observation ensemble
 ``parameters.json``          stream-network topology (to find upstream HRUs)
+The control file has the monthly groups ``actet_mon`` and ``soil_moist_mon`` but no
+mean-monthly ones. ``actet_mean_mon`` and ``soil_moist_mean_mon`` are derived here
+(per HRU and calendar month, mean over the calibration years) for every ensemble.
 
 Observed display
 ----------------
@@ -36,16 +39,27 @@ own segment plus every segment upstream of it, and the plotted value is the
 **mean** over those HRUs per time key (applied identically to sim and obs).
 Streamflow targets are selected directly by gage id.
 
-The ``streamflow_5day_*`` signature groups are drawn together in ONE plot per
-gage, so the 5-day record reads as a continuous time series. The observed base
-dots use a distinct black marker shape per signature group (low, ex_low, pulse,
-small, large; ascending and descending); the base line, bands and simulated
-series are the same as every other group.
+The event-class streamflow targets come in two families, ``streamflow_5day_*``
+(5-day means) and ``streamflow_daily_*`` (daily values). A run can have either,
+both or neither (``basin_target_choices.yaml``, notebook 01). Each family's
+signature groups are drawn together in ONE plot per gage, so its record reads
+as a continuous time series. The observed base dots use a distinct black
+marker shape per signature group (low, ex_low, pulse, small, large; ascending
+and descending); the base line, bands and simulated series are the same as
+every other group. The daily plot draws its lines and dots with WebGL
+(``Scattergl``) and joins each band into one trace, so it stays responsive
+with about 8,000 points per gage.
 
-The combined 5-day plot is a two-panel STACK sharing the x and y axes: the top
+Each combined plot is a two-panel STACK sharing the x and y axes: the top
 panel is the PRIOR (iteration-0 base as the solid red line, iteration-0
 ensemble 5-95% range as the red band) and the bottom panel is the calibrated
 plot described above. The observed series is the same in both.
+
+The change in KGE is scored separately for each family (all flows on a
+continuous monthly series, plus high- and low-flow buckets). For daily, a
+month-year is used when at least half of its calendar days have a value, and a
+month with more than ``DKGE_DAILY_FLAG_MISSING_DAYS`` days missing is flagged
+(open marker in the daily change-in-KGE figure).
 
 Each element (observed base, observed band, sim starting, sim base, sim band)
 is its own legend entry, so it can be toggled on and off from the legend.
@@ -75,30 +89,44 @@ HRU_GROUPS = {
 }
 # Monthly streamflow target groups: one plot each.
 STREAMFLOW_MONTHLY_GROUPS = {"streamflow_mon", "streamflow_mean_mon"}
-# All streamflow_5day_* signature groups are drawn together in ONE plot per gage
-# (output key below). Observed points use a distinct black MARKER SHAPE per
-# signature group (no color coding); the base line, percentile lines, and
-# simulated series are the same as every other group.
+# Event-class streamflow families. All signature groups of one family are drawn
+# together in ONE plot per gage (output key = the family name). Observed points
+# use a distinct black MARKER SHAPE per signature group (no color coding); the
+# base line, percentile lines, and simulated series are the same as every other
+# group.
 FIVEDAY_KEY = "streamflow_5day"
-FIVEDAY_MARKERS = {
-    "streamflow_5day_low": "circle",
-    "streamflow_5day_ex_low": "square",
-    "streamflow_5day_pulse_ascnd": "triangle-up",
-    "streamflow_5day_pulse_dscnd": "triangle-down",
-    "streamflow_5day_small_ascnd": "diamond",
-    "streamflow_5day_small_dscnd": "diamond-open",
-    "streamflow_5day_large_ascnd": "star-triangle-up",
-    "streamflow_5day_large_dscnd": "star-triangle-down",
+DAILY_KEY = "streamflow_daily"
+EVENT_FAMILIES = (FIVEDAY_KEY, DAILY_KEY)
+EVENT_LABELS = {FIVEDAY_KEY: "5-day", DAILY_KEY: "daily"}
+# Short key used in file names (calib_eval_dkge_5day_<gage>.html, ...).
+EVENT_FILE_KEYS = {FIVEDAY_KEY: "5day", DAILY_KEY: "daily"}
+SIGNATURE_MARKERS = {
+    "low": "circle",
+    "ex_low": "square",
+    "pulse_ascnd": "triangle-up",
+    "pulse_dscnd": "triangle-down",
+    "small_ascnd": "diamond",
+    "small_dscnd": "diamond-open",
+    "large_ascnd": "star-triangle-up",
+    "large_dscnd": "star-triangle-down",
 }
+EVENT_MARKERS = {f"{fam}_{sig}": m for fam in EVENT_FAMILIES
+                 for sig, m in SIGNATURE_MARKERS.items()}
+FIVEDAY_MARKERS = {g: m for g, m in EVENT_MARKERS.items() if g.startswith(FIVEDAY_KEY)}
 _FALLBACK_MARKERS = ["cross", "x", "star", "hexagram", "pentagon"]
 # Every streamflow group; used to tell which gages had a streamflow target.
-STREAMFLOW_GROUPS = STREAMFLOW_MONTHLY_GROUPS | {
-    "streamflow_5day_low", "streamflow_5day_ex_low",
-    "streamflow_5day_pulse_ascnd", "streamflow_5day_pulse_dscnd",
-    "streamflow_5day_small_ascnd", "streamflow_5day_small_dscnd",
-    "streamflow_5day_large_ascnd", "streamflow_5day_large_dscnd",
-}
+STREAMFLOW_GROUPS = STREAMFLOW_MONTHLY_GROUPS | set(EVENT_MARKERS)
 SKIP_GROUPS = {"streamflow_nodata"}
+
+
+def event_family(group):
+    """The event-class streamflow family (``streamflow_5day`` or
+    ``streamflow_daily``) a group or plot key belongs to, or ``None``."""
+    g = str(group)
+    for fam in EVENT_FAMILIES:
+        if g == fam or g.startswith(fam + "_"):
+            return fam
+    return None
 
 X_TITLE = {
     "actet_mean_mon": "month", "soil_moist_mean_mon": "month",
@@ -122,12 +150,46 @@ Y_TITLE = {
 # --------------------------------------------------------------------------- #
 # Reading the ensembles
 # --------------------------------------------------------------------------- #
+# Monthly HRU groups from which a mean-monthly (climatology) group is derived for
+# the plots. The control file carries only the monthly groups; the mean-monthly
+# groups below are built here, so the plots keep their 12-month panels.
+MEAN_MONTHLY_FROM = {"actet_mon": "actet_mean_mon",
+                     "soil_moist_mon": "soil_moist_mean_mon"}
+def mean_monthly_map(names) -> dict:
+    """``{derived_name: [source monthly names]}`` for the monthly HRU groups.
+    ``actet_mon:2013_9:7290`` -> ``actet_mean_mon:9:7290``: the source names of
+    one HRU and calendar month, across all calibration years, share one derived
+    name. Names of other groups are ignored."""
+    out = {}
+    for n in names:
+        p = str(n).split(":")
+        dst = MEAN_MONTHLY_FROM.get(p[0])
+        if dst is None or len(p) != 3 or "_" not in p[1]:
+            continue
+        out.setdefault(f"{dst}:{int(p[1].split('_')[1])}:{p[2]}", []).append(str(n))
+    return out
+def add_mean_monthly(frame: pd.DataFrame) -> pd.DataFrame:
+    """Append the derived mean-monthly columns to a realization x obsnme frame.
+    Each derived value is the mean, per realization, of that HRU's values for one
+    calendar month over all calibration years (NaN skipped). Columns already
+    present are left alone, so the call is safe on archives that have them."""
+    if frame.empty:
+        return frame
+    groups = {k: v for k, v in mean_monthly_map(frame.columns).items()
+              if k not in set(frame.columns)}
+    if not groups:
+        return frame
+    src = [n for v in groups.values() for n in v]
+    key = [k for k, v in groups.items() for _ in v]
+    new = frame[src].T.groupby(key, sort=False).mean().T
+    return pd.concat([frame, new], axis=1)
 def read_ensemble(path) -> pd.DataFrame:
-    """Read an ensemble csv; index = realization name, columns = names (str)."""
+    """Read an ensemble csv; index = realization name, columns = names (str).
+    The derived mean-monthly columns (see :func:`add_mean_monthly`) are appended."""
     df = pd.read_csv(path, index_col=0, low_memory=False)
     df.index = [str(i) for i in df.index]
     df.columns = [str(c) for c in df.columns]
-    return df
+    return add_mean_monthly(df)
 
 
 def choose_realizations(run_dir, case: str, iteration: int,
@@ -174,8 +236,11 @@ def check_forward_run_5day(run_dir) -> str:
     Older forward runs ravelled the 5-day streamflow array time-outer/gage-inner
     while labelling it gage-outer/time-inner, so every simulated 5-day value sat
     under the wrong gage/date name. The fixed script transposes the array to
-    ``(poi_gages, time)`` first. Returns one of ``"ok"``, ``"missing_fix"``,
-    ``"no_5day_block"``, ``"no_forward_run"``.
+    ``(poi_gages, time)`` first. A forward run that writes the streamflow from the
+    observation index files notebook 01 ships (``<family>_obs_index.csv``, gage
+    and time read per row) cannot have the problem and is also ``"ok"``.
+    Returns one of ``"ok"``, ``"missing_fix"``, ``"no_5day_block"``,
+    ``"no_forward_run"``.
     """
     fr = pl.Path(run_dir) / "forward_run.py"
     if not fr.is_file():
@@ -183,6 +248,8 @@ def check_forward_run_5day(run_dir) -> str:
     text = fr.read_text(encoding="utf-8", errors="replace")
     if "streamflow_5day" not in text:
         return "no_5day_block"
+    if "_obs_index.csv" in text:
+        return "ok"
     return "ok" if re.search(r"transpose\(\s*['\"]poi_gages['\"]\s*,\s*['\"]time['\"]", text) else "missing_fix"
 
 
@@ -201,10 +268,13 @@ def extract_targets(run_dir, case: str, iteration: int, plan, out_path) -> pl.Pa
       for the observed 5-95% band.
     * ``sim_ensemble`` (sim_realization x obsnme) -- the full FINAL-iteration
       simulated ensemble, for the simulated 5-95% band and the change-in-KGE metric.
-    * ``sim_ensemble_prior`` (sim_prior_realization x obsnme_5day) -- the full
-      ITERATION-0 (prior) simulated ensemble, restricted to the
-      ``streamflow_5day_*`` observations. It drives the top (prior) panel of the
-      stacked 5-day plot; it is limited to those names to keep the archive small.
+    * ``sim_ensemble_prior`` (sim_prior_realization x obsnme_prior) -- the full
+      ITERATION-0 (prior) simulated ensemble, restricted to the event-class
+      streamflow observations (``streamflow_5day_*`` and ``streamflow_daily_*``).
+      It drives the top (prior) panel of the stacked 5-day and daily plots and
+      the prior members of the event summaries; it is limited to those names to
+      keep the archive smaller. The daily names add roughly 8 bytes x
+      realizations x daily targets (about 180 MB for 500 x 44,000).
     * ``obgnme`` (obsnme) -- each name's observation group.
     """
     run_dir = pl.Path(run_dir)
@@ -212,7 +282,14 @@ def extract_targets(run_dir, case: str, iteration: int, plan, out_path) -> pl.Pa
     od["obsnme"] = od["obsnme"].astype(str)
     names = list(od["obsnme"])
     obgnme = pd.Series(od["obgnme"].astype(str).values, index=od["obsnme"].values)
-
+    weight = pd.Series(od["weight"].astype(float).values, index=od["obsnme"].values)
+    # Mean-monthly groups derived from the monthly ones (read_ensemble adds the
+    # columns); register their names and groups too.
+    _have = set(names)
+    _mm = [k for k in mean_monthly_map(names) if k not in _have]
+    names = names + _mm
+    obgnme = pd.concat([obgnme, pd.Series([k.split(":")[0] for k in _mm],
+                                          index=_mm, dtype=object)])
     sim_by_iter = {
         0: read_ensemble(run_dir / f"{case}.0.obs.csv"),
         iteration: read_ensemble(run_dir / f"{case}.{iteration}.obs.csv"),
@@ -232,11 +309,11 @@ def extract_targets(run_dir, case: str, iteration: int, plan, out_path) -> pl.Pa
     # Full FINAL-iteration simulated ensemble (all realizations), aligned to the
     # obs-name order. Drives the simulated 5-95% band and the change-in-KGE metric.
     sim_full = sim_by_iter[iteration].reindex(columns=names)
-    # Prior (iteration-0) ensemble, 5-day streamflow names only.
-    five_day_names = [n for n in names
-                      if obgnme[n].startswith("streamflow_5day")
-                      and obgnme[n] not in SKIP_GROUPS]
-    sim_prior = sim_by_iter[0].reindex(columns=five_day_names)
+    # Prior (iteration-0) ensemble, event-class streamflow names only.
+    event_names = [n for n in names
+                   if event_family(obgnme[n]) is not None
+                   and obgnme[n] not in SKIP_GROUPS]
+    sim_prior = sim_by_iter[0].reindex(columns=event_names)
     ds = xr.Dataset(
         {
             "sim": (("realization", "obsnme"), np.array(sim_rows, dtype=float)),
@@ -245,9 +322,12 @@ def extract_targets(run_dir, case: str, iteration: int, plan, out_path) -> pl.Pa
                              obs_full.values.astype(float)),
             "sim_ensemble": (("sim_realization", "obsnme"),
                              sim_full.values.astype(float)),
-            "sim_ensemble_prior": (("sim_prior_realization", "obsnme_5day"),
+            "sim_ensemble_prior": (("sim_prior_realization", "obsnme_prior"),
                                    sim_prior.values.astype(float)),
             "obgnme": (("obsnme",), obgnme.reindex(names).values),
+            # control-file weight (NaN for the derived mean-monthly names); the
+            # plots tint zero-weighted daily streamflow and the scores skip it
+            "weight": (("obsnme",), weight.reindex(names).values.astype(float)),
         },
         coords={
             "realization": labels,
@@ -255,11 +335,17 @@ def extract_targets(run_dir, case: str, iteration: int, plan, out_path) -> pl.Pa
             "sim_realization": [str(i) for i in sim_full.index],
             "sim_prior_realization": [str(i) for i in sim_prior.index],
             "obsnme": names,
-            "obsnme_5day": five_day_names,
+            "obsnme_prior": event_names,
         },
     )
     ds.attrs["case"] = case
     ds.attrs["final_iteration"] = iteration
+    # Streamflow families written as log10(Q + c) (notebook 01): the archive
+    # keeps the PEST values; load_targets converts them back to cfs.
+    import json
+
+    from assist.pest.basin_target_choices import streamflow_log_offsets
+    ds.attrs["streamflow_log_offsets"] = json.dumps(streamflow_log_offsets(run_dir / "ancillary"))
     out_path = pl.Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ds.to_netcdf(out_path)
@@ -275,10 +361,30 @@ class TargetData:
     sim_ens: pd.DataFrame      # sim_realization x obsnme (full final-iter sim ensemble)
     obgnme: pd.Series          # obsnme -> observation group
     realizations: list         # evaluation realization labels, in plot order
-    # iteration-0 (prior) sim ensemble, 5-day streamflow names only; empty for
-    # archives written before the stacked prior/calibrated 5-day plot existed.
+    # iteration-0 (prior) sim ensemble, event-class streamflow names only (5-day
+    # and daily; older archives hold the 5-day names only, or nothing).
     sim_ens_prior: pd.DataFrame = field(default_factory=pd.DataFrame)
     final_iteration: int = None  # iteration the archive was extracted for
+    # obsnme -> control-file weight; empty for archives written before weights
+    # were stored (then nothing is treated as zero-weighted).
+    weight: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+
+
+def from_log_streamflow(frame: pd.DataFrame, log_offsets: dict) -> pd.DataFrame:
+    """Columns whose name starts with a prefix in ``log_offsets``
+    (``{"streamflow_daily": 5.0}``) hold ``log10(Q + c)``; return a copy with
+    them converted back to ``Q = 10**y - c`` (cfs). No-data values (at or below
+    ``SENTINEL``) are left as they are."""
+    if frame is None or frame.empty:
+        return frame
+    out = frame.copy()
+    for prefix, c in log_offsets.items():
+        cols = [k for k in out.columns if str(k).startswith(prefix + "_") or str(k).startswith(prefix + ":")]
+        if not cols:
+            continue
+        v = out[cols].to_numpy(dtype=float)
+        out[cols] = np.where(v > SENTINEL, np.power(10.0, v) - float(c), v)
+    return out
 
 
 def load_targets(path) -> TargetData:
@@ -310,9 +416,25 @@ def load_targets(path) -> TargetData:
         realizations = [str(r) for r in ds["realization"].values]
         final_iteration = (int(ds.attrs["final_iteration"])
                            if "final_iteration" in ds.attrs else None)
+        import json
+        log_offsets = json.loads(ds.attrs.get("streamflow_log_offsets", "{}") or "{}")
+        weight = (pd.Series(ds["weight"].values.astype(float),
+                            index=[str(n) for n in ds["obsnme"].values])
+                  if "weight" in ds else pd.Series(dtype=float))
+    # Streamflow written as log10(Q + c): convert back to cfs, so every plot and
+    # score below works in flow units whatever scale PEST++ was calibrated on.
+    if log_offsets:
+        sim, obs_ens, sim_ens, sim_ens_prior = (
+            from_log_streamflow(f, log_offsets) for f in (sim, obs_ens, sim_ens, sim_ens_prior))
+    # Archives written before the mean-monthly groups were derived lack them.
+    sim, obs_ens, sim_ens = (add_mean_monthly(f) for f in (sim, obs_ens, sim_ens))
+    _new = [c for c in sim.columns if c not in obgnme.index]
+    if _new:
+        obgnme = pd.concat([obgnme, pd.Series([c.split(":")[0] for c in _new],
+                                              index=_new, dtype=object)])
     return TargetData(sim=sim, obs_ens=obs_ens, sim_ens=sim_ens, obgnme=obgnme,
                       realizations=realizations, sim_ens_prior=sim_ens_prior,
-                      final_iteration=final_iteration)
+                      final_iteration=final_iteration, weight=weight)
 
 
 # --------------------------------------------------------------------------- #
@@ -379,8 +501,9 @@ def parse_key_and_tail(group: str, name: str):
     """
     body = name[len(group) + 1:] if name.startswith(group + ":") else None
     if body is None:
-        # 5-day names carry an EFC code before the time: streamflow_5day_3_1:1994_10_28:14134000
-        m = re.match(r"^streamflow_5day[\w\-]*:(.+)$", name)
+        # 5-day and daily names carry an EFC code before the time:
+        # streamflow_5day_3_1:1994_10_28:14134000, streamflow_daily_4_1:...
+        m = re.match(r"^streamflow_(?:5day|daily)[\w\-]*:(.+)$", name)
         body = m.group(1) if m else None
     if body is None:
         return None, None
@@ -397,7 +520,7 @@ def time_key_to_x(group: str, key: str):
     if group in ("runoff_mon", "streamflow_mon"):
         y, m = key.split("_")                             # YYYY_MM
         return pd.Timestamp(int(y), int(m), 1)
-    if group == "swe_monthly" or group.startswith("streamflow_5day"):
+    if group == "swe_monthly" or event_family(group) is not None:
         y, m, d = key.split("_")                          # YYYY_MM_DD
         return pd.Timestamp(int(y), int(m), int(d))
     return key
@@ -482,6 +605,11 @@ def obs_base_and_band(obs_ens_df: pd.DataFrame) -> pd.DataFrame:
 # series is scored only if at least DKGE_MIN_MONTHS month-years are kept.
 DKGE_MIN_POINTS_PER_MONTH = 3
 DKGE_MIN_MONTHS = 12
+# Daily streamflow: a month-year is used when at least this fraction of its
+# calendar days have a value (less than half -> dropped), and a used month with
+# more than DKGE_DAILY_FLAG_MISSING_DAYS days missing is flagged in the plots.
+DKGE_DAILY_MIN_FRACTION = 0.5
+DKGE_DAILY_FLAG_MISSING_DAYS = 3
 DKGE_ALTERNATIVE = "two-sided"   # Wilcoxon alternative: two-sided | greater | less
 KGE_COMPONENTS = ["KGE", "r", "alpha", "beta"]
 
@@ -563,10 +691,13 @@ def _set_pbias(out: dict, bf: pd.Series, bp: pd.Series) -> None:
 def delta_kge(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
               prior_base: pd.Series,
               min_points_per_month: int = DKGE_MIN_POINTS_PER_MONTH,
-              min_months: int = DKGE_MIN_MONTHS) -> dict:
-    """Change in monthly KGE (final minus prior base) for a gage's 5-day streamflow.
+              min_months: int = DKGE_MIN_MONTHS,
+              min_fraction_of_month: float = None,
+              flag_missing_days: int = None) -> dict:
+    """Change in monthly KGE (final minus prior base) for a gage's 5-day or
+    daily streamflow.
 
-    Inputs are the gage-aggregated 5-day series indexed by date. ``obs_ens_df``
+    Inputs are the gage-aggregated 5-day (or daily) series indexed by date. ``obs_ens_df``
     and ``sim_ens_df`` have realizations as columns (the observed reference is
     its ``base`` column, or the median if there is none); ``prior_base`` is the
     iteration-0 ``base`` simulation (the ``starting`` column of the gage's sim
@@ -580,7 +711,12 @@ def delta_kge(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
        the same points;
     2. average those points to one value per month-year (observed, member and
        prior alike), dropping month-years with fewer than
-       ``min_points_per_month`` points;
+       ``min_points_per_month`` points. With ``min_fraction_of_month`` (daily
+       values) the rule is instead: drop a month-year unless at least that
+       fraction of its calendar days have a point (0.5: fewer than half the
+       days -> dropped). ``flag_missing_days`` then marks a kept month with
+       more than that many days missing (``flagged`` in ``monthly_base``);
+       flagged months are still scored;
     3. line the monthly means up in time (one series across all the
        calibration years) and compute one 2009 KGE (:func:`kge_components`) for
        the member and one for the prior base against the observed series;
@@ -601,7 +737,9 @@ def delta_kge(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
     :func:`pbias_pct`), ``median_pbias``, ``base_pbias_final``,
     ``base_pbias_prior``, ``components_base`` (``KGE``/``r``/``alpha``/``beta`` x ``prior``/``final``
     for the base) and ``monthly_base`` (the base's scored monthly series:
-    ``obs``, ``prior``, ``final``, ``n_points``, indexed by month start).
+    ``obs``, ``prior``, ``final``, ``n_points``, indexed by month start; with
+    ``min_fraction_of_month`` also ``days_in_month``, ``n_missing`` and
+    ``flagged``).
     """
     out = _empty_dkge()
     if (obs_ens_df is None or sim_ens_df is None or prior_base is None
@@ -628,7 +766,13 @@ def delta_kge(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
         return masked.groupby(month_year).mean()
 
     n_pts = pd.DataFrame(ok.astype(int), index=dates, columns=members).groupby(month_year).sum()
-    keep = n_pts >= int(min_points_per_month)
+    if min_fraction_of_month is not None:
+        dim = np.asarray(pd.PeriodIndex(n_pts.index).days_in_month, dtype=float)
+        keep = pd.DataFrame(n_pts.to_numpy() >= float(min_fraction_of_month) * dim[:, None],
+                            index=n_pts.index, columns=n_pts.columns)
+    else:
+        dim = None
+        keep = n_pts >= int(min_points_per_month)
     o_m = _monthly(np.repeat(o[:, None], len(members), axis=1)).where(keep)
     p_m = _monthly(np.repeat(p[:, None], len(members), axis=1)).where(keep)
     f_m = _monthly(f).where(keep)
@@ -668,6 +812,11 @@ def delta_kge(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
         out["components_base"] = pd.DataFrame(comp).reindex(KGE_COMPONENTS)
         mb = pd.DataFrame({"obs": o_m["base"], "prior": p_m["base"],
                            "final": f_m["base"], "n_points": n_pts["base"]})
+        if dim is not None:
+            mb["days_in_month"] = dim.astype(int)
+            mb["n_missing"] = mb["days_in_month"] - mb["n_points"]
+            lim = DKGE_DAILY_FLAG_MISSING_DAYS if flag_missing_days is None else flag_missing_days
+            mb["flagged"] = mb["n_missing"] > int(lim)
         mb = mb[keep["base"]]
         mb.index = mb.index.to_timestamp()
         mb.index.name = "month"
@@ -729,8 +878,10 @@ def _gap_breaks(index, group: str) -> np.ndarray:
         step = pd.Timedelta(days=32)          # one month (slack for 28-31 day months)
     elif group == "swe_monthly":
         step = pd.Timedelta(days=32)
-    elif group.startswith("streamflow_5day"):
+    elif event_family(group) == FIVEDAY_KEY:
         step = pd.Timedelta(days=6)           # one 5-day bin (slack of 1 day)
+    elif event_family(group) == DAILY_KEY:
+        step = pd.Timedelta(hours=36)         # one day (a missing day breaks)
     else:
         return breaks
     for i in range(1, len(idx)):
@@ -761,8 +912,10 @@ def _point_halfwidth(group: str, xs):
     if group in ("recharge_ann", "soil_moist_ann",
                  "actet_mean_mon", "soil_moist_mean_mon", "streamflow_mean_mon"):
         return 0.35  # integer x (year or month)
-    if group.startswith("streamflow_5day"):
+    if event_family(group) == FIVEDAY_KEY:
         return pd.Timedelta(days=2)
+    if event_family(group) == DAILY_KEY:
+        return pd.Timedelta(hours=10)
     return pd.Timedelta(days=12)  # monthly groups
 
 
@@ -880,30 +1033,51 @@ def _stamp_box(fig: go.Figure, text: str, xref: str = "paper", yref: str = "pape
     )
 
 
+def _kge_basis(res: dict) -> tuple:
+    """``(label, count text)`` for a stamped KGE: ``res["kge_basis"]`` (set by
+    :func:`stamp_kge`, e.g. ``"daily"``) and the number of points, or the
+    change-in-KGE default ``("monthly", "<n> month-years")``."""
+    label = res.get("kge_basis", "monthly")
+    count = res.get("count_text") or f"{res['n_months']} month-years"
+    return label, count
+
+
+def stamp_kge(res: dict, basis: str, unit: str) -> dict:
+    """Mark a :func:`delta_kge_points` result for stamping on a plot: the KGE
+    is labelled ``basis`` (``"daily"``, ``"monthly"``) and its point count is
+    shown as ``<n_points> <unit>``."""
+    res["kge_basis"] = basis
+    res["count_text"] = f"{res.get('n_points', 0)} {unit}"
+    return res
+
+
 def _add_dkge_annotation(fig: go.Figure, res: dict, xref: str = "paper",
                          yref: str = "paper") -> None:
-    """Stamp the monthly change-in-KGE result for one gage (calibrated panel):
-    the base realization's change, where it falls in the ensemble's change
-    distribution, and the ensemble median."""
+    """Stamp a change-in-KGE result for one gage (calibrated panel): the base
+    realization's change, where it falls in the ensemble's change distribution,
+    and the ensemble median. Labelled monthly unless ``res`` carries another
+    basis (:func:`stamp_kge`)."""
     if not res or not np.isfinite(res.get("base_dkge", float("nan"))):
         return
     pct = res["base_percentile"]
+    basis, count = _kge_basis(res)
     _stamp_box(fig, (
-        f"monthly &Delta;KGE (final &minus; prior)<br>"
+        f"{basis} &Delta;KGE (final &minus; prior)<br>"
         f"base: {res['base_dkge']:+.2f} "
         f"(KGE {res['base_kge_prior']:.2f} &rarr; {res['base_kge_final']:.2f})<br>"
         f"base at {pct:.0f}th percentile of ensemble<br>"
         f"ensemble median: {res['median_dkge']:+.2f}<br>"
         f"<span style='color:#888'>{res['n_members']} members, "
-        f"{res['n_months']} month-years</span>"),
+        f"{count}</span>"),
         xref=xref, yref=yref)
 
 
 def _add_prior_kge_annotation(fig: go.Figure, res: dict, xref: str, yref: str) -> None:
-    """Stamp the base realization's prior monthly KGE on the prior panel."""
+    """Stamp the base realization's prior KGE on the prior panel."""
     if not res or not np.isfinite(res.get("base_kge_prior", float("nan"))):
         return
-    _stamp_box(fig, f"monthly KGE, base: {res['base_kge_prior']:.2f}",
+    basis, _count = _kge_basis(res)
+    _stamp_box(fig, f"{basis} KGE, base: {res['base_kge_prior']:.2f}",
                xref=xref, yref=yref)
 
 
@@ -1016,46 +1190,164 @@ def add_sim_traces(fig: go.Figure, sim_df: pd.DataFrame, group: str,
                             symbol=marker_symbol[label])))
 
 
-def _fiveday_panel(sim_df, obs_ens_df, x_group, sim_ens_df=None) -> go.Figure:
-    """Traces for ONE 5-day streamflow panel (no layout, no metric box).
+def _broken(frame: pd.DataFrame, col: str, group: str):
+    """``(x, y)`` lists for ONE line trace: the series of ``col`` with ``None``
+    inserted where :func:`_gap_breaks` finds a gap, so a single trace breaks
+    across every gap (instead of one trace per segment)."""
+    f = frame[[col]].dropna().sort_index()
+    br = _gap_breaks(f.index, group)
+    xs, ys = [], []
+    for i, (x, v) in enumerate(zip(f.index, f[col].to_numpy(dtype=float))):
+        if br[i]:
+            xs.append(None); ys.append(None)
+        xs.append(x); ys.append(v)
+    return xs, ys
 
-    The observed base line, 5-95% band and percentile lines span the whole
-    record (one continuous observed series, broken only at calibration-year
-    gaps). The base DOTS use a distinct black marker shape per signature group
-    (``x_group`` maps each x/date to its group), so the signatures are
-    distinguishable without color. The simulated red lines and 5-95% band are
-    the same as every other plot.
-    """
+
+def _band_polygons(frame: pd.DataFrame, group: str):
+    """``(x, y, singles)``: every gap-free segment of at least two points as a
+    closed p95-out/p05-back polygon, joined with ``None`` into one ``toself``
+    trace, and the isolated single points (for rectangles)."""
+    b = frame[frame[["p05", "p95"]].notna().all(axis=1)].sort_index()
+    xs, ys, singles = [], [], []
+    for seg in _segments(b, group):
+        if len(seg) < 2:
+            singles.append(seg.iloc[0])
+            continue
+        xi = list(seg.index)
+        xs += xi + xi[::-1] + [xi[0], None]
+        ys += list(seg["p95"].values) + list(seg["p05"].values)[::-1] + [seg["p95"].iloc[0], None]
+    return xs, ys, pd.DataFrame(singles)
+
+
+def _add_observed_band_fast(fig: go.Figure, ow: pd.DataFrame, group: str) -> None:
+    """:func:`add_observed_band` (without the dots) for long daily series: one
+    filled trace for the whole gray band and one WebGL line trace each for the
+    base and the two percentile lines, broken at every gap."""
+    ow = ow.dropna(subset=["base"]).sort_index()
+    if ow.empty:
+        return
+    bx, by, singles = _band_polygons(ow, group)
+    shown = False
+    if bx:
+        fig.add_trace(go.Scatter(
+            x=bx, y=by, fill="toself", fillcolor="rgba(130,130,130,0.25)",
+            mode="lines", line=dict(width=0, color="rgba(130,130,130,0.6)"),
+            hoverinfo="skip", legendgroup="obs_band", name="observed 5-95% range"))
+        shown = True
+    if not singles.empty and _add_point_rectangles(
+            fig, singles, "p05", "p95", group,
+            fillcolor="rgba(130,130,130,0.25)", linecolor="rgba(130,130,130,0.6)",
+            legendgroup="obs_band", name="observed 5-95% range", showlegend=not shown):
+        shown = True
+    for col in ("p05", "p95"):
+        x, y = _broken(ow, col, group)
+        fig.add_trace(go.Scattergl(x=x, y=y, mode="lines",
+                                   line=dict(color="rgba(80,80,80,0.9)", width=0.8),
+                                   legendgroup="obs_band", showlegend=False, hoverinfo="skip"))
+    x, y = _broken(ow, "base", group)
+    fig.add_trace(go.Scattergl(x=x, y=y, mode="lines", line=dict(color="black", width=2.0),
+                               legendgroup="obs_base", showlegend=False, hoverinfo="skip"))
+
+
+def _add_sim_traces_fast(fig: go.Figure, sim_df: pd.DataFrame, group: str,
+                         sim_ens_df: pd.DataFrame = None) -> None:
+    """:func:`add_sim_traces` for long daily series: one filled trace for the
+    red band and one WebGL line trace each for ``base`` and ``starting``,
+    broken at every gap. Isolated points are drawn as markers."""
+    if sim_ens_df is not None and not sim_ens_df.empty:
+        sb = pd.DataFrame(index=sim_ens_df.index)
+        sb["p05"] = sim_ens_df.quantile(0.05, axis=1)
+        sb["p95"] = sim_ens_df.quantile(0.95, axis=1)
+        sb = sb.dropna(how="all").sort_index()
+        bx, by, singles = _band_polygons(sb, group)
+        shown = False
+        if bx:
+            fig.add_trace(go.Scatter(
+                x=bx, y=by, fill="toself", fillcolor="rgba(214,39,40,0.18)",
+                mode="lines", line=dict(width=0, color="rgba(214,39,40,0.6)"),
+                hoverinfo="skip", legendgroup="sim_band", name="sim 5-95% range"))
+            shown = True
+        if not singles.empty:
+            _add_point_rectangles(
+                fig, singles, "p05", "p95", group,
+                fillcolor="rgba(214,39,40,0.22)", linecolor="rgba(214,39,40,0.6)",
+                legendgroup="sim_band", name="sim 5-95% range", showlegend=not shown)
+        for col in ("p05", "p95"):
+            x, y = _broken(sb, col, group)
+            fig.add_trace(go.Scattergl(x=x, y=y, mode="lines",
+                                       line=dict(color="rgba(214,39,40,0.7)", width=0.8),
+                                       legendgroup="sim_band", showlegend=False,
+                                       hoverinfo="skip"))
+    for label, dash, width in (("base", "solid", 2.0), ("starting", "dash", 1.6)):
+        if label not in sim_df.columns:
+            continue
+        x, y = _broken(sim_df, label, group)
+        if not x:
+            continue
+        fig.add_trace(go.Scattergl(
+            x=x, y=y, mode="lines+markers" if len(x) == 1 else "lines",
+            name=f"sim {label}", legendgroup=f"sim_{label}",
+            line=dict(color="#d62728", width=width, dash=dash),
+            marker=dict(color="#d62728", size=5)))
+
+
+def _event_panel(sim_df, obs_ens_df, x_group, sim_ens_df=None,
+                 family: str = FIVEDAY_KEY) -> go.Figure:
+    """Traces for ONE 5-day or daily streamflow panel (no layout, no metric box).
+    The daily family uses the WebGL drawing (:func:`_add_observed_band_fast`,
+    :func:`_add_sim_traces_fast`); the 5-day family keeps the original
+    per-segment traces."""
+    fast = family == DAILY_KEY
     fig = go.Figure()
     ow = obs_base_and_band(obs_ens_df).dropna(subset=["base"]).sort_index()
-
-    # Band + base/percentile lines across the full record; the per-group shape
-    # dots below replace the single base-dot trace, so draw_dots=False here.
-    add_observed_band(fig, ow, "streamflow_5day", draw_dots=False)
-
-    # Overlay per-group base dots with distinct black marker shapes.
+    if fast:
+        _add_observed_band_fast(fig, ow, family)
+    else:
+        add_observed_band(fig, ow, family, draw_dots=False)
     grp = pd.Series(x_group)
     ow = ow.assign(group=grp.reindex(ow.index).values)
     present = [g for g in ow["group"].dropna().unique()]
-    known = [g for g in FIVEDAY_MARKERS if g in present]
-    others = sorted(g for g in present if g not in FIVEDAY_MARKERS)
+    known = [g for g in EVENT_MARKERS if g in present]
+    others = sorted(g for g in present if g not in EVENT_MARKERS)
+    scatter = go.Scattergl if fast else go.Scatter
     for i, g in enumerate(known + others):
         sub = ow[ow["group"] == g]
-        symbol = FIVEDAY_MARKERS.get(g) or _FALLBACK_MARKERS[i % len(_FALLBACK_MARKERS)]
-        fig.add_trace(go.Scatter(
+        symbol = EVENT_MARKERS.get(g) or _FALLBACK_MARKERS[i % len(_FALLBACK_MARKERS)]
+        fig.add_trace(scatter(
             x=sub.index, y=sub["base"].values, mode="markers",
-            name=f"observed {g.replace('streamflow_5day_', '')}",
+            name=f"observed {g.replace(family + '_', '')}",
             legendgroup=f"obs_{g}",
-            marker=dict(color="black", size=7, symbol=symbol)))
-
-    add_sim_traces(fig, sim_df, "streamflow_5day", sim_ens_df)
+            marker=dict(color="black", size=5 if fast else 7, symbol=symbol)))
+    if fast:
+        _add_sim_traces_fast(fig, sim_df, family, sim_ens_df)
+    else:
+        add_sim_traces(fig, sim_df, family, sim_ens_df)
     return fig
+
+
+def _fiveday_panel(sim_df, obs_ens_df, x_group, sim_ens_df=None) -> go.Figure:
+    """Traces for ONE 5-day streamflow panel; :func:`_event_panel` for
+    ``streamflow_5day``. The observed base line, 5-95% band and percentile
+    lines span the whole record; the base DOTS use a distinct black marker
+    shape per signature group (``x_group`` maps each date to its group)."""
+    return _event_panel(sim_df, obs_ens_df, x_group, sim_ens_df, family=FIVEDAY_KEY)
 
 
 def build_fiveday_figure(gage, sim_df, obs_ens_df, x_group, realizations,
                          sim_ens_df=None, sim_ens_prior_df=None,
                          iteration=None, dkge=None) -> go.Figure:
-    """Combined 5-day streamflow plot: every signature group on one time axis.
+    """The combined 5-day plot; :func:`build_event_figure` for ``streamflow_5day``."""
+    return build_event_figure(gage, sim_df, obs_ens_df, x_group, realizations,
+                              sim_ens_df=sim_ens_df, sim_ens_prior_df=sim_ens_prior_df,
+                              iteration=iteration, dkge=dkge, family=FIVEDAY_KEY)
+
+
+def build_event_figure(gage, sim_df, obs_ens_df, x_group, realizations,
+                       sim_ens_df=None, sim_ens_prior_df=None,
+                       iteration=None, dkge=None, family: str = FIVEDAY_KEY) -> go.Figure:
+    """Combined 5-day or daily streamflow plot (``family``): every signature
+    group on one time axis.
 
     With ``sim_ens_prior_df`` (the iteration-0 ensemble aggregated to this gage)
     the figure is a STACK of two panels sharing the x and y axes:
@@ -1073,14 +1365,15 @@ def build_fiveday_figure(gage, sim_df, obs_ens_df, x_group, realizations,
     KGE and where the base falls in the ensemble. ``realizations`` is accepted
     for signature compatibility but no longer used.
     """
-    calibrated = _fiveday_panel(sim_df, obs_ens_df, x_group, sim_ens_df)
+    calibrated = _event_panel(sim_df, obs_ens_df, x_group, sim_ens_df, family=family)
     final_label = "calibrated" + (f" (iteration {iteration})" if iteration is not None else "")
+    flab = EVENT_LABELS.get(family, family)
 
     if sim_ens_prior_df is None or sim_ens_prior_df.empty:
         fig = calibrated
         _add_dkge_annotation(fig, dkge)
         fig.update_layout(
-            title=f"5-day streamflow &mdash; gage {gage}  "
+            title=f"{flab} streamflow &mdash; gage {gage}  "
                   f"(obs vs sim; observed marker shape = signature group)",
             xaxis_title="date", yaxis_title="streamflow (cfs)",
             height=560, template="plotly_white",
@@ -1095,7 +1388,7 @@ def build_fiveday_figure(gage, sim_df, obs_ens_df, x_group, realizations,
     prior_sim = (sim_df[["starting"]].rename(columns={"starting": "base"})
                  if "starting" in sim_df.columns
                  else sim_df.iloc[:, :0])
-    prior = _fiveday_panel(prior_sim, obs_ens_df, x_group, sim_ens_prior_df)
+    prior = _event_panel(prior_sim, obs_ens_df, x_group, sim_ens_prior_df, family=family)
 
     fig = make_subplots(
         rows=2, cols=1, shared_xaxes=True,
@@ -1120,7 +1413,7 @@ def build_fiveday_figure(gage, sim_df, obs_ens_df, x_group, realizations,
     _add_dkge_annotation(fig, dkge, xref="x2 domain", yref="y2 domain")
 
     fig.update_layout(
-        title=f"5-day streamflow &mdash; gage {gage}  "
+        title=f"{flab} streamflow &mdash; gage {gage}  "
               f"(obs vs sim, prior above / calibrated below; "
               f"observed marker shape = signature group)",
         height=980, template="plotly_white",
@@ -1133,6 +1426,88 @@ def build_fiveday_figure(gage, sim_df, obs_ens_df, x_group, realizations,
     fig.update_yaxes(title_text="streamflow (cfs)", matches="y", row=2, col=1)
     fig.update_xaxes(title_text="date", row=2, col=1)
     return fig
+
+
+ZERO_WEIGHT_TINT = "rgba(255,165,0,0.16)"
+ZERO_WEIGHT_LABEL = "zero weight (driver/observation conflict)"
+
+
+def zero_weight_dates(td: TargetData, gage, family: str = DAILY_KEY) -> list:
+    """Dates of ``gage``'s ``family`` targets that have weight 0 in the control
+    file (e.g. the driver/observation conflict days excluded in notebook 01),
+    sorted. Empty for archives without weights."""
+    if td.weight is None or td.weight.empty:
+        return []
+    names = [n for n in td.obgnme.index
+             if event_family(td.obgnme[n]) == family and td.obgnme[n] not in SKIP_GROUPS
+             and n.split(":")[-1] == str(gage)]
+    w = td.weight.reindex(names)
+    out = set()
+    for n in w[w == 0].index:
+        key, _tail = parse_key_and_tail(family, n)
+        if key is not None:
+            out.add(time_key_to_x(family, key))
+    return sorted(out)
+
+
+def _drop_dates(frame, dates):
+    """``frame`` without the rows whose index is in ``dates`` (None passes)."""
+    if frame is None or not len(dates):
+        return frame
+    return frame.drop(index=[d for d in dates if d in frame.index])
+
+
+def _periods(dates, unit: str):
+    """Merge sorted dates into ``(start, end)`` x ranges: consecutive days into
+    one band (``unit="day"``, half a day either side), or the calendar months
+    that contain them (``unit="month"``, first day to first day of the next)."""
+    if not len(dates):
+        return []
+    if unit == "month":
+        months = sorted({pd.Timestamp(d).to_period("M") for d in dates})
+        out, a, b = [], months[0], months[0]
+        for m in months[1:]:
+            if m == b + 1:
+                b = m
+            else:
+                out.append((a.start_time, (b + 1).start_time)); a = b = m
+        out.append((a.start_time, (b + 1).start_time))
+        return out
+    ds = sorted(pd.Timestamp(d) for d in dates)
+    out, a, b = [], ds[0], ds[0]
+    for d in ds[1:]:
+        if d - b == pd.Timedelta(days=1):
+            b = d
+        else:
+            out.append((a - pd.Timedelta(hours=12), b + pd.Timedelta(hours=12))); a = b = d
+    out.append((a - pd.Timedelta(hours=12), b + pd.Timedelta(hours=12)))
+    return out
+
+
+def add_zero_weight_tint(fig: go.Figure, dates, unit: str = "day", row=None, col=None,
+                         label: str = ZERO_WEIGHT_LABEL) -> None:
+    """Shade the background of ``fig`` over the zero-weighted ``dates`` (one
+    band per run of consecutive days, or per run of months with ``unit="month"``)
+    and add a legend entry for the tint. ``row``/``col`` pick a subplot; on a
+    figure with subplots the default is every row of column 1."""
+    spans = _periods(dates, unit)
+    if not spans:
+        return
+    grid = getattr(fig, "_grid_ref", None) is not None
+    kw = {}
+    if grid:
+        kw = {"row": row if row is not None else "all", "col": col if col is not None else 1}
+    for x0, x1 in spans:
+        fig.add_vrect(x0=x0, x1=x1, fillcolor=ZERO_WEIGHT_TINT, line_width=0,
+                      layer="below", **kw)
+    legend = go.Scatter(x=[None], y=[None], mode="markers", name=label,
+                        marker=dict(symbol="square", size=14, color=ZERO_WEIGHT_TINT,
+                                    line=dict(color="rgba(255,140,0,0.6)", width=1)),
+                        hoverinfo="skip")
+    if grid:
+        fig.add_trace(legend, row=row or 1, col=col or 1)
+    else:
+        fig.add_trace(legend)
 
 
 def calibration_streamflow_gages(td: TargetData) -> set:
@@ -1164,7 +1539,8 @@ def select_gages(td: TargetData, poi_gage_id, gage_set: str = "all-poi",
 def iter_gage_plot_data(td: TargetData, gage, params, nhm_id):
     """Yield ``(plot_key, sim_df, obs_ens_df, sim_ens_df, x_group, prior_ens_df)``
     for each plot of one gage. ``x_group`` and ``prior_ens_df`` (the iteration-0
-    ensemble) are only set for the 5-day plot (else None).
+    ensemble) are only set for the 5-day and daily plots, whose keys are
+    ``streamflow_5day`` and ``streamflow_daily`` (else None).
 
     Shared by :func:`build_gage_figures` and :func:`collect_dkge_metrics` so
     the group/pool selection and aggregation live in one place.
@@ -1188,28 +1564,71 @@ def iter_gage_plot_data(td: TargetData, gage, params, nhm_id):
             continue
         yield group, sim_df, obs_df, sim_ens_df, None, None
 
-    # All 5-day signature groups for this gage, together in one plot.
-    sub_groups = [g for g in td.obgnme.unique()
-                  if g.startswith("streamflow_5day") and g not in SKIP_GROUPS]
-    pool = [n for n in td.obgnme[td.obgnme.isin(sub_groups)].index
-            if n.split(":")[-1] == str(gage)]
-    if pool:
+    # All signature groups of each event family for this gage, together in
+    # one plot per family (5-day, then daily).
+    for family in EVENT_FAMILIES:
+        sub_groups = [g for g in td.obgnme.unique()
+                      if event_family(g) == family and g not in SKIP_GROUPS]
+        pool = [n for n in td.obgnme[td.obgnme.isin(sub_groups)].index
+                if n.split(":")[-1] == str(gage)]
+        if not pool:
+            continue
         sim_df, obs_df, sim_ens_df = aggregate_group_for_gage(
-            td, "streamflow_5day", pool, contrib_nhm, is_hru=False)
-        if sim_df is not None and not sim_df.dropna(how="all").empty:
-            # each (gage, date) has exactly one name, so x -> group is unambiguous
-            x_group = {}
-            for nm in pool:
-                key, _ = parse_key_and_tail("streamflow_5day", nm)
-                if key is not None:
-                    x_group[time_key_to_x("streamflow_5day", key)] = td.obgnme[nm]
-            prior_ens_df = aggregate_prior_ensemble(
-                td, "streamflow_5day", pool, contrib_nhm, is_hru=False)
-            yield FIVEDAY_KEY, sim_df, obs_df, sim_ens_df, x_group, prior_ens_df
+            td, family, pool, contrib_nhm, is_hru=False)
+        if sim_df is None or sim_df.dropna(how="all").empty:
+            continue
+        # each (gage, date) has exactly one name, so x -> group is unambiguous
+        x_group = {}
+        for nm in pool:
+            key, _ = parse_key_and_tail(family, nm)
+            if key is not None:
+                x_group[time_key_to_x(family, key)] = td.obgnme[nm]
+        prior_ens_df = aggregate_prior_ensemble(td, family, pool, contrib_nhm, is_hru=False)
+        yield family, sim_df, obs_df, sim_ens_df, x_group, prior_ens_df
 
 
-def build_dkge_figure(gage, res: dict) -> go.Figure:
-    """Per-gage change-in-KGE figure (two panels).
+def _add_monthly_series(fig: go.Figure, res: dict, row: int, col: int) -> None:
+    """The base's scored monthly series (observed, prior base, final base) as
+    lines broken at the validation-year gaps, with filled markers for complete
+    months and OPEN markers for months flagged as having more than
+    ``flag_missing_days`` days missing (still scored)."""
+    mb = res.get("monthly_base")
+    if mb is None or mb.empty:
+        return
+    if "flagged" not in mb.columns:
+        mb = mb.assign(flagged=False, n_missing=0)
+    lim = res.get("flag_missing_days", DKGE_DAILY_FLAG_MISSING_DAYS)
+    for col_, name, color, dash in (("obs", "observed (monthly mean)", "black", "solid"),
+                                    ("prior", "prior base", "rgba(110,110,110,0.95)", "dash"),
+                                    ("final", "final base", "#d62728", "solid")):
+        x, y = _broken(mb, col_, "streamflow_mon")
+        fig.add_trace(go.Scatter(x=x, y=y, mode="lines", name=name,
+                                 legendgroup=f"month_{col_}",
+                                 line=dict(color=color, width=1.6, dash=dash)),
+                      row=row, col=col)
+        for flagged, symbol in ((False, "circle"), (True, "circle-open")):
+            sub = mb[(mb["flagged"] == flagged) & mb[col_].notna()]
+            if sub.empty:
+                continue
+            fig.add_trace(go.Scatter(
+                x=sub.index, y=sub[col_].values, mode="markers", name=name,
+                legendgroup=f"month_{col_}", showlegend=False,
+                marker=dict(symbol=symbol, size=7, color=color, line=dict(color=color, width=1.5)),
+                customdata=np.stack([sub["n_points"].values, sub["n_missing"].values], axis=1),
+                hovertemplate=(f"{name}<br>%{{x|%Y-%m}}: %{{y:.1f}} cfs<br>"
+                               "%{customdata[0]} days with data, %{customdata[1]} missing"
+                               "<extra></extra>")),
+                row=row, col=col)
+    if mb["flagged"].any():
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name=f"open marker: more than {lim} days missing",
+            marker=dict(symbol="circle-open", size=8, color="gray", line=dict(width=1.5))),
+            row=row, col=col)
+
+
+def build_dkge_figure(gage, res: dict, family: str = FIVEDAY_KEY) -> go.Figure:
+    """Per-gage change-in-KGE figure (two panels; for the daily family, plus a
+    bottom panel with the scored monthly series, see :func:`_add_monthly_series`).
 
     Left: histogram of the final-ensemble members' ``dkge`` (continuous monthly
     KGE of the member minus that of the prior base), with lines at zero (no
@@ -1218,9 +1637,20 @@ def build_dkge_figure(gage, res: dict) -> go.Figure:
     components (``r``, ``alpha``, ``beta``), prior vs final; 1 is perfect for
     all four, so the bars show which component calibration moved.
     """
-    fig = make_subplots(rows=1, cols=2, column_widths=[0.6, 0.4],
-                        subplot_titles=("ensemble change in monthly KGE",
-                                        "base: KGE and its components"))
+    monthly = family == DAILY_KEY and not res.get("monthly_base", pd.DataFrame()).empty
+    flab = EVENT_LABELS.get(family, family)
+    if monthly:
+        fig = make_subplots(rows=2, cols=2, column_widths=[0.6, 0.4],
+                            row_heights=[0.45, 0.55], vertical_spacing=0.14,
+                            specs=[[{}, {}], [{"colspan": 2}, None]],
+                            subplot_titles=("ensemble change in monthly KGE",
+                                            "base: KGE and its components",
+                                            "base: monthly series scored (means of the "
+                                            "daily targets)"))
+    else:
+        fig = make_subplots(rows=1, cols=2, column_widths=[0.6, 0.4],
+                            subplot_titles=("ensemble change in monthly KGE",
+                                            "base: KGE and its components"))
     d = res["dkge"].dropna()
     fig.add_trace(go.Histogram(x=d.values, nbinsx=30, name="ensemble members",
                                marker_color="rgba(214,39,40,0.45)"), row=1, col=1)
@@ -1251,10 +1681,14 @@ def build_dkge_figure(gage, res: dict) -> go.Figure:
                                  textposition="outside"), row=1, col=2)
         fig.add_hline(y=1.0, line=dict(color="gray", dash="dot"), row=1, col=2)
         fig.update_yaxes(title_text="value (1 = perfect)", row=1, col=2)
+    if monthly:
+        _add_monthly_series(fig, res, row=2, col=1)
+        fig.update_yaxes(title_text="streamflow (cfs)", row=2, col=1)
+        fig.update_xaxes(title_text="month", row=2, col=1)
     fig.update_layout(
-        title=(f"Change in monthly KGE &mdash; gage {gage}  "
+        title=(f"Change in monthly KGE, {flab} streamflow &mdash; gage {gage}  "
                f"({res['n_members']} members, {res['n_months']} month-years scored)"),
-        height=460, template="plotly_white", barmode="group",
+        height=900 if monthly else 460, template="plotly_white", barmode="group",
         legend=dict(orientation="h", yanchor="bottom", y=1.1, x=0),
         margin=dict(t=110, r=30, l=70, b=60))
     return fig
@@ -1262,27 +1696,71 @@ def build_dkge_figure(gage, res: dict) -> go.Figure:
 
 def build_gage_figures(td: TargetData, gage, params, nhm_id,
                        min_points_per_month: int = DKGE_MIN_POINTS_PER_MONTH,
-                       min_months: int = DKGE_MIN_MONTHS) -> dict:
+                       min_months: int = DKGE_MIN_MONTHS,
+                       daily_min_fraction: float = DKGE_DAILY_MIN_FRACTION,
+                       daily_flag_missing_days: int = DKGE_DAILY_FLAG_MISSING_DAYS,
+                       min_points_bucket: int = None) -> dict:
     """All figures for one gage, as ``{plot key: Figure}``.
 
     Keys are the HRU / monthly-streamflow group names, plus ``streamflow_5day``
-    for the combined 5-day plot and ``dkge_5day`` for the change-in-KGE figure
-    (only when the gage has 5-day targets and a scorable change in KGE).
+    and ``streamflow_daily`` for the combined event plots and ``dkge_5day`` /
+    ``dkge_daily`` for the change-in-KGE figures (only when the gage has those
+    targets and a scorable change in KGE).
+
+    KGE stamped on the plots (prior KGE on the prior panel, change in KGE on the
+    calibrated panel):
+
+    * 5-day plot: the monthly KGE (continuous monthly series of the 5-day
+      points), the same as the 5-day change-in-KGE score;
+    * daily plot: the **daily** KGE, on every daily point where the observed
+      value, the member and the prior base all have a value (at least
+      ``min_points_bucket`` points; default :data:`DKGE_MIN_POINTS_BUCKET`).
+      The monthly KGE of the daily targets stays in ``dkge_daily``;
+    * ``streamflow_mon`` plot: the **monthly** KGE on the monthly streamflow
+      targets themselves (at least ``min_months`` months).
     """
+    if min_points_bucket is None:
+        min_points_bucket = DKGE_MIN_POINTS_BUCKET
     figs = {}
     for key, sim_df, obs_df, sim_ens_df, x_group, prior_ens_df in iter_gage_plot_data(
             td, gage, params, nhm_id):
-        if key == FIVEDAY_KEY:
-            res = _gage_dkge(sim_df, obs_df, sim_ens_df, min_points_per_month, min_months)
-            figs[key] = build_fiveday_figure(
+        if key in EVENT_FAMILIES:
+            # zero-weighted days (e.g. driver/observation conflicts) are drawn,
+            # tinted, but left out of every score
+            zw = zero_weight_dates(td, gage, key)
+            obs_scored = _drop_dates(obs_df, zw)
+            res = _gage_dkge(sim_df, obs_scored, sim_ens_df, min_points_per_month, min_months,
+                             family=key, daily_min_fraction=daily_min_fraction,
+                             daily_flag_missing_days=daily_flag_missing_days)
+            stamp = res
+            if key == DAILY_KEY:
+                prior = sim_df["starting"] if "starting" in sim_df.columns else None
+                stamp = stamp_kge(delta_kge_points(obs_scored, sim_ens_df, prior,
+                                                   min_points=min_points_bucket),
+                                  "daily", "days")
+            figs[key] = build_event_figure(
                 gage, sim_df, obs_df, x_group, td.realizations,
                 sim_ens_df=sim_ens_df, sim_ens_prior_df=prior_ens_df,
-                iteration=td.final_iteration, dkge=res)
+                iteration=td.final_iteration, dkge=stamp, family=key)
+            add_zero_weight_tint(figs[key], zw, "day")
             if np.isfinite(res["base_dkge"]):
-                figs["dkge_5day"] = build_dkge_figure(gage, res)
+                figs[f"dkge_{EVENT_FILE_KEYS[key]}"] = build_dkge_figure(gage, res, family=key)
+                if key == DAILY_KEY and "streamflow_daily" in figs and zw:
+                    add_zero_weight_tint(figs[f"dkge_{EVENT_FILE_KEYS[key]}"], zw, "month",
+                                         row=2, col=1,
+                                         label="month with zero-weighted days left out")
         else:
             figs[key] = build_group_figure(
                 gage, key, sim_df, obs_df, td.realizations, sim_ens_df=sim_ens_df)
+            if key == "streamflow_mon" and "starting" in sim_df.columns:
+                _add_dkge_annotation(figs[key], stamp_kge(
+                    delta_kge_points(obs_df, sim_ens_df, sim_df["starting"],
+                                     min_points=min_months),
+                    "monthly", "months"))
+            if key == "streamflow_mon":
+                # months whose mean was computed without the zero-weighted days
+                add_zero_weight_tint(figs[key], zero_weight_dates(td, gage, DAILY_KEY), "month",
+                                     label="month with zero-weighted days left out")
     return figs
 
 
@@ -1295,24 +1773,38 @@ def build_gage_figures(td: TargetData, gage, params, nhm_id,
 # bucket is a subset of dates scattered through the year, so it is scored on
 # its 5-day points directly; monthly means of a subset would not be real
 # monthly flows. A bucket needs DKGE_MIN_POINTS_BUCKET valid points.
-DKGE_BUCKETS = [
-    ("streamflow_5day_high", "scnd", "high flows"),
-    ("streamflow_5day_low", "_low", "low flows"),
-]
+# The daily signature groups split the same way, scored on their daily points.
+BUCKET_SPECS = [("high", "scnd", "high flows"), ("low", "_low", "low flows")]
+
+
+def dkge_buckets(family: str = FIVEDAY_KEY) -> list:
+    """``[(bucket group, pattern, label)]`` for one event family, e.g.
+    ``("streamflow_daily_high", "scnd", "high flows")``."""
+    return [(f"{family}_{b}", pat, lab) for b, pat, lab in BUCKET_SPECS]
+
+
+def dkge_groups(family: str = FIVEDAY_KEY) -> list:
+    """The change-in-KGE groups of one family: all flows, then the buckets."""
+    return [family] + [g for g, _p, _l in dkge_buckets(family)]
+
+
+DKGE_BUCKETS = dkge_buckets(FIVEDAY_KEY)
 DKGE_MIN_POINTS_BUCKET = 30
 DKGE_ALL_GROUP = FIVEDAY_KEY
-DKGE_GROUP_LABELS = {DKGE_ALL_GROUP: "all flows (monthly)",
-                     **{g: lab for g, _pat, lab in DKGE_BUCKETS}}
+ALL_DKGE_GROUPS = [g for fam in EVENT_FAMILIES for g in dkge_groups(fam)]
+DKGE_GROUP_LABELS = {fam: "all flows (monthly)" for fam in EVENT_FAMILIES}
+DKGE_GROUP_LABELS.update({g: lab for fam in EVENT_FAMILIES
+                          for g, _pat, lab in dkge_buckets(fam)})
 
 
 def delta_kge_points(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
                      prior_base: pd.Series, dates=None,
                      min_points: int = DKGE_MIN_POINTS_BUCKET) -> dict:
-    """Change in KGE (final minus prior base) scored on 5-day points directly.
+    """Change in KGE (final minus prior base) scored on 5-day or daily points directly.
 
     Same inputs and outputs as :func:`delta_kge`, restricted to ``dates`` (a
     flow bucket), but with no monthly averaging: for each realization the KGE
-    is computed on the 5-day points where the observation, the realization and
+    is computed on the points where the observation, the realization and
     the prior base are all finite, and the prior base is scored on exactly
     those points. A realization with fewer than ``min_points`` points gets NaN.
     ``n_points`` is the number of points scored for the base; ``n_months`` is
@@ -1372,22 +1864,34 @@ def delta_kge_points(obs_ens_df: pd.DataFrame, sim_ens_df: pd.DataFrame,
 
 
 def _gage_dkge(sim_df, obs_ens_df, sim_ens_df, min_points_per_month, min_months,
-               x_group=None, min_points_bucket: int = DKGE_MIN_POINTS_BUCKET) -> dict:
-    """:func:`delta_kge` for one gage, using the iteration-0 ``starting`` base
-    as the prior. With ``x_group`` (date -> 5-day signature group) the result
-    also carries ``buckets``: ``{bucket group: delta_kge_points result}`` for
-    the high- and low-flow buckets. Empty result when the gage has no
-    ``starting`` series."""
+               x_group=None, min_points_bucket: int = DKGE_MIN_POINTS_BUCKET,
+               family: str = FIVEDAY_KEY,
+               daily_min_fraction: float = DKGE_DAILY_MIN_FRACTION,
+               daily_flag_missing_days: int = DKGE_DAILY_FLAG_MISSING_DAYS) -> dict:
+    """:func:`delta_kge` for one gage and event ``family``, using the
+    iteration-0 ``starting`` base as the prior. The 5-day family uses
+    ``min_points_per_month``; the daily family keeps a month-year when at least
+    ``daily_min_fraction`` of its days have a value and flags months with more
+    than ``daily_flag_missing_days`` missing. With ``x_group`` (date ->
+    signature group) the result also carries ``buckets``: ``{bucket group:
+    delta_kge_points result}`` for the high- and low-flow buckets. Empty result
+    when the gage has no ``starting`` series."""
     prior = sim_df["starting"] if "starting" in sim_df.columns else None
+    daily = family == DAILY_KEY
     res = delta_kge(obs_ens_df, sim_ens_df, prior,
                     min_points_per_month=min_points_per_month,
-                    min_months=min_months)
+                    min_months=min_months,
+                    min_fraction_of_month=daily_min_fraction if daily else None,
+                    flag_missing_days=daily_flag_missing_days if daily else None)
+    res["family"] = family
+    if daily:
+        res["flag_missing_days"] = int(daily_flag_missing_days)
     mb = res["monthly_base"]
     res["n_points"] = int(mb["n_points"].sum()) if not mb.empty else 0
     res["buckets"] = {}
     if x_group:
         xg = pd.Series(x_group)
-        for group, pattern, _label in DKGE_BUCKETS:
+        for group, pattern, _label in dkge_buckets(family):
             dates = xg[xg.str.contains(pattern, na=False)].index
             res["buckets"][group] = delta_kge_points(
                 obs_ens_df, sim_ens_df, prior, dates=dates,
@@ -1398,6 +1902,8 @@ def _gage_dkge(sim_df, obs_ens_df, sim_ens_df, min_points_per_month, min_months,
 DKGE_CSV = "dkge_metrics.csv"
 DKGE_WILCOXON_CSV = "dkge_wilcoxon.csv"
 DKGE_SUMMARY_HTML = "calib_eval_dkge_summary.html"
+DKGE_SUMMARY_HTML_DAILY = "calib_eval_dkge_summary_daily.html"
+DKGE_SUMMARY_FILES = {FIVEDAY_KEY: DKGE_SUMMARY_HTML, DAILY_KEY: DKGE_SUMMARY_HTML_DAILY}
 DKGE_COLUMNS = ["gage", "group", "method", "n_months", "n_points", "n_members",
                 "kge_prior_base", "kge_final_base", "base_dkge", "median_dkge",
                 "dkge_p05", "dkge_p95", "base_percentile",
@@ -1430,52 +1936,69 @@ def collect_dkge_metrics(td: TargetData, params, gages,
                          min_points_per_month: int = DKGE_MIN_POINTS_PER_MONTH,
                          min_months: int = DKGE_MIN_MONTHS,
                          alternative: str = DKGE_ALTERNATIVE,
-                         min_points_bucket: int = DKGE_MIN_POINTS_BUCKET):
-    """Change-in-KGE for every gage that has 5-day streamflow targets.
+                         min_points_bucket: int = DKGE_MIN_POINTS_BUCKET,
+                         daily_min_fraction: float = DKGE_DAILY_MIN_FRACTION,
+                         daily_flag_missing_days: int = DKGE_DAILY_FLAG_MISSING_DAYS):
+    """Change-in-KGE for every gage that has 5-day or daily streamflow targets.
 
     Returns ``(table, wilcoxon, results)``:
 
-    * ``table`` -- up to three rows per gage: ``streamflow_5day`` (all flows,
-      continuous monthly KGE), ``streamflow_5day_high`` and
-      ``streamflow_5day_low`` (the flow buckets, KGE on the 5-day points).
+    * ``table`` -- up to three rows per gage and family: ``streamflow_5day``
+      (all flows, continuous monthly KGE), ``streamflow_5day_high`` and
+      ``streamflow_5day_low`` (the flow buckets, KGE on the 5-day points), and
+      the same three for ``streamflow_daily``.
       Columns: ``method``, ``n_months`` (month-years, all-flows row),
       ``n_points`` (5-day points scored for the base), ensemble size, the
       base's prior and final KGE, ``base_dkge``, the ensemble ``median_dkge``
       and its 5th/95th percentiles, and ``base_percentile``.
-    * ``wilcoxon`` -- one row per group: :func:`dkge_wilcoxon` of the per-gage
-      ``median_dkge`` for that group.
-    * ``results`` -- ``{gage: delta_kge result dict}`` for the all-flows score,
-      each with a ``buckets`` entry holding the two bucket results.
+    * ``wilcoxon`` -- one row per group of every family present:
+      :func:`dkge_wilcoxon` of the per-gage ``median_dkge`` for that group.
+    * ``results`` -- ``{gage: {family: delta_kge result dict}}`` for the
+      all-flows score, each with a ``buckets`` entry holding the two bucket
+      results. Use :func:`_group_result` to get one group's result.
     """
     nhm_id = [int(x) for x in np.asarray(params["nhm_id"])]
     rows, results = [], {}
     for gage in gages:
         for key, sim_df, obs_df, sim_ens_df, x_group, _prior in iter_gage_plot_data(
                 td, gage, params, nhm_id):
-            if key != FIVEDAY_KEY:
+            if key not in EVENT_FAMILIES:
                 continue
+            obs_df = _drop_dates(obs_df, zero_weight_dates(td, gage, key))
             res = _gage_dkge(sim_df, obs_df, sim_ens_df, min_points_per_month,
                              min_months, x_group=x_group,
-                             min_points_bucket=min_points_bucket)
-            results[str(gage)] = res
-            rows.append(_dkge_row(gage, DKGE_ALL_GROUP, "monthly mean series", res))
-            for group, _pat, _lab in DKGE_BUCKETS:
+                             min_points_bucket=min_points_bucket, family=key,
+                             daily_min_fraction=daily_min_fraction,
+                             daily_flag_missing_days=daily_flag_missing_days)
+            results.setdefault(str(gage), {})[key] = res
+            rows.append(_dkge_row(gage, key, "monthly mean series", res))
+            for group, _pat, _lab in dkge_buckets(key):
                 if group in res["buckets"]:
-                    rows.append(_dkge_row(gage, group, "5-day points",
+                    rows.append(_dkge_row(gage, group, f"{EVENT_LABELS[key]} points",
                                           res["buckets"][group]))
     table = pd.DataFrame(rows, columns=DKGE_COLUMNS)
     num = [c for c in DKGE_COLUMNS if c not in ("gage", "group", "method")]
     table[num] = table[num].astype(float).round(3)
-    groups = [DKGE_ALL_GROUP] + [g for g, _p, _l in DKGE_BUCKETS]
+    groups = [g for fam in families_scored(results) for g in dkge_groups(fam)]
     wil = pd.DataFrame([{"group": g, **dkge_wilcoxon(table[table["group"] == g],
                                                      alternative=alternative)}
-                        for g in groups])
+                        for g in groups],
+                       columns=["group", "n_gages", "n_improved", "median_of_medians",
+                                "statistic", "p_value", "alternative"])
     return table, wil, results
 
 
+def families_scored(results: dict) -> list:
+    """The event families (in :data:`EVENT_FAMILIES` order) that any gage in
+    ``results`` was scored for."""
+    have = {fam for r in results.values() for fam in r}
+    return [f for f in EVENT_FAMILIES if f in have]
+
+
 def _group_result(results: dict, gage: str, group: str) -> dict:
-    res = results.get(gage, {})
-    return res if group == DKGE_ALL_GROUP else res.get("buckets", {}).get(group, {})
+    fam = event_family(group)
+    res = results.get(gage, {}).get(fam, {})
+    return res if group == fam else res.get("buckets", {}).get(group, {})
 
 
 DKGE_COMBINED_LABEL = "all gages (mean)"
@@ -1515,8 +2038,64 @@ def combined_dkge(table: pd.DataFrame, results: dict, group: str) -> dict:
     return out
 
 
+# Space between the bottom of the panels and the caption, enough for the tick
+# labels and a two-line x-axis title.
+CAPTION_OFFSET_PX = 80
+
+
+def add_figure_caption(fig: go.Figure, text: str, width_chars: int = 210) -> go.Figure:
+    """Add ``text`` as a wrapped caption below the panels of ``fig``. The
+    figure's height and bottom margin grow by the caption's height, so the
+    panels keep their size."""
+    import textwrap
+
+    lines = textwrap.wrap(text, width_chars)
+    b = int(fig.layout.margin.b or 60)
+    fig.add_annotation(
+        text="<br>".join(lines), xref="paper", yref="paper", x=0, y=0,
+        xanchor="left", yanchor="top", yshift=-CAPTION_OFFSET_PX, showarrow=False,
+        align="left", font=dict(size=13, color="rgb(60,60,60)"))
+    fig.update_layout(margin=dict(b=b + CAPTION_OFFSET_PX + 18 * len(lines)),
+                      height=int(fig.layout.height or 800) + 18 * len(lines))
+    return fig
+
+
+def dkge_summary_caption(family: str = FIVEDAY_KEY) -> str:
+    """Caption of the change-in-KGE summary figure for one event family."""
+    if family == FIVEDAY_KEY:
+        return DKGE_SUMMARY_CAPTION
+    return (
+        "Change in Kling-Gupta efficiency (KGE) for the daily streamflow targets, from "
+        "the prior (iteration-0) base realization to the calibrated (final-iteration) "
+        "ensemble, at each gage with daily streamflow targets. Calibration water years "
+        "only. Each box is the change for every member of the final ensemble, measured "
+        "against the prior base; the black diamond is the final base realization. "
+        "Positive = calibration improved the fit. Left: all flows, KGE on the continuous "
+        "monthly series of the daily targets (a month is used when at least half its "
+        "days have a value). Middle: high flows (pulse and flood signature groups). "
+        "Right: low flows (low and extreme-low groups); the two buckets are scored on "
+        "their daily points directly. Panel titles give the Wilcoxon signed-rank test "
+        "on the per-gage median change. Blue bottom row: each member's change averaged "
+        "over all gages, every gage counting equally."
+    )
+
+
+DKGE_SUMMARY_CAPTION = (
+    "Change in Kling-Gupta efficiency (KGE) for the 5-day streamflow targets, from the "
+    "prior (iteration-0) base realization to the calibrated (final-iteration) ensemble, "
+    "at each gage with streamflow targets. Calibration water years only. Each box is the "
+    "change for every member of the final ensemble, measured against the prior base; the "
+    "black diamond is the final base realization. Positive = calibration improved the "
+    "fit. Left: all flows, KGE on the continuous monthly series built from the 5-day "
+    "points. Middle: high flows (pulse and flood signature groups). Right: low flows (low "
+    "and extreme-low groups); the two buckets are scored on their 5-day points directly. "
+    "Panel titles give the Wilcoxon signed-rank test on the per-gage median change. Blue "
+    "bottom row: each member's change averaged over all gages, every gage counting equally."
+)
+
+
 def build_dkge_summary_figure(table: pd.DataFrame, results: dict,
-                              wilcoxon: pd.DataFrame) -> go.Figure:
+                              wilcoxon: pd.DataFrame, family: str = FIVEDAY_KEY) -> go.Figure:
     """Across-gage view in three panels: all flows (continuous monthly KGE),
     high flows and low flows (KGE on the 5-day points of each bucket). Each
     panel has one box per gage of the ensemble members' change, the ``base``
@@ -1526,10 +2105,11 @@ def build_dkge_summary_figure(table: pd.DataFrame, results: dict,
 
     The bottom row of each panel, ``all gages (mean)``, is
     :func:`combined_dkge`: a box of each member's change averaged over the
-    gages, with the base's averaged change as a black diamond."""
-    groups = [DKGE_ALL_GROUP] + [g for g, _p, _l in DKGE_BUCKETS]
+    gages, with the base's averaged change as a black diamond. ``family``
+    picks the 5-day or the daily groups."""
+    groups = dkge_groups(family)
     wil = wilcoxon.set_index("group")
-    allg = table[table["group"] == DKGE_ALL_GROUP]
+    allg = table[table["group"] == family]
     order = allg.sort_values("median_dkge", na_position="first")["gage"].tolist()
     # Plotly draws the first category at the bottom of a category axis.
     y_order = [DKGE_COMBINED_LABEL] + order
@@ -1593,30 +2173,35 @@ def build_dkge_summary_figure(table: pd.DataFrame, results: dict,
     if order:
         fig.add_hline(y=0.5, line=dict(color="rgba(80,80,80,0.5)", width=1))
     fig.update_layout(
-        title=("Change in KGE across gages (box = ensemble, diamond = base; "
-               "blue row = mean over all gages)<br>"
+        title=(f"Change in KGE across gages, {EVENT_LABELS[family]} streamflow "
+               "(box = ensemble, diamond = base; blue row = mean over all gages)<br>"
                "<sup>all flows: KGE on the continuous monthly series; high/low "
-               "flows: KGE on the 5-day points of each bucket</sup>"),
+               f"flows: KGE on the {EVENT_LABELS[family]} points of each bucket</sup>"),
         height=max(460, 40 * len(y_order) + 240), template="plotly_white",
         legend=dict(orientation="h", yanchor="bottom", y=1.12, x=0),
         margin=dict(t=160, r=30, l=90, b=60))
-    return fig
+    return add_figure_caption(fig, dkge_summary_caption(family), width_chars=180)
 
 
 def plot_calibration_evaluation(td: TargetData, params, out_dir, gages,
                                 min_points_per_month: int = DKGE_MIN_POINTS_PER_MONTH,
                                 min_months: int = DKGE_MIN_MONTHS,
                                 alternative: str = DKGE_ALTERNATIVE,
-                                min_points_bucket: int = DKGE_MIN_POINTS_BUCKET) -> dict:
+                                min_points_bucket: int = DKGE_MIN_POINTS_BUCKET,
+                                daily_min_fraction: float = DKGE_DAILY_MIN_FRACTION,
+                                daily_flag_missing_days: int = DKGE_DAILY_FLAG_MISSING_DAYS
+                                ) -> dict:
     """Write one HTML per gage per plot, plus the change-in-KGE tables.
 
     Layout: ``<out_dir>/<gage>/calib_eval_<key>_<gage>.html`` (``key`` includes
-    ``dkge_5day`` where scorable), ``<out_dir>/dkge_metrics.csv`` (per gage and
+    ``dkge_5day`` / ``dkge_daily`` where scorable), ``<out_dir>/dkge_metrics.csv`` (per gage and
     group), ``<out_dir>/dkge_wilcoxon.csv`` (one row per group),
     ``<out_dir>/dkge_members.csv`` (every realization's change, for
     comparing runs), ``<out_dir>/dkge_settings.json`` and
-    ``<out_dir>/calib_eval_dkge_summary.html``. Returns ``{gage: [paths]}`` (the
-    per-gage HTML paths only).
+    one summary figure per event family present
+    (``<out_dir>/calib_eval_dkge_summary.html`` for 5-day,
+    ``calib_eval_dkge_summary_daily.html`` for daily). Returns
+    ``{gage: [paths]}`` (the per-gage HTML paths only).
     """
     out_dir = pl.Path(out_dir)
     nhm_id = [int(x) for x in np.asarray(params["nhm_id"])]
@@ -1627,7 +2212,10 @@ def plot_calibration_evaluation(td: TargetData, params, out_dir, gages,
         paths = []
         figs = build_gage_figures(td, gage, params, nhm_id,
                                   min_points_per_month=min_points_per_month,
-                                  min_months=min_months)
+                                  min_months=min_months,
+                                  daily_min_fraction=daily_min_fraction,
+                                  daily_flag_missing_days=daily_flag_missing_days,
+                                  min_points_bucket=min_points_bucket)
         for key, fig in figs.items():
             p = gage_dir / f"calib_eval_{key}_{gage}.html"
             fig.write_html(str(p), include_plotlyjs="cdn")
@@ -1636,13 +2224,17 @@ def plot_calibration_evaluation(td: TargetData, params, out_dir, gages,
     table, wilcoxon, results = collect_dkge_metrics(
         td, params, gages, min_points_per_month=min_points_per_month,
         min_months=min_months, alternative=alternative,
-        min_points_bucket=min_points_bucket)
+        min_points_bucket=min_points_bucket,
+        daily_min_fraction=daily_min_fraction,
+        daily_flag_missing_days=daily_flag_missing_days)
     write_dkge_outputs(out_dir, table, wilcoxon, results, dkge_settings(
         min_points_per_month, min_months, min_points_bucket, alternative,
-        td.final_iteration))
-    if table["median_dkge"].notna().any():
-        build_dkge_summary_figure(table, results, wilcoxon).write_html(
-            str(out_dir / DKGE_SUMMARY_HTML), include_plotlyjs="cdn")
+        td.final_iteration, daily_min_fraction, daily_flag_missing_days))
+    for family in families_scored(results):
+        sub = table[table["group"].isin(dkge_groups(family))]
+        if sub["median_dkge"].notna().any():
+            build_dkge_summary_figure(table, results, wilcoxon, family=family).write_html(
+                str(out_dir / DKGE_SUMMARY_FILES[family]), include_plotlyjs="cdn")
     return written
 
 
@@ -1653,14 +2245,18 @@ DKGE_SETTINGS_JSON = "dkge_settings.json"
 def dkge_settings(min_points_per_month=DKGE_MIN_POINTS_PER_MONTH,
                   min_months=DKGE_MIN_MONTHS,
                   min_points_bucket=DKGE_MIN_POINTS_BUCKET,
-                  alternative=DKGE_ALTERNATIVE, final_iteration=None) -> dict:
+                  alternative=DKGE_ALTERNATIVE, final_iteration=None,
+                  daily_min_fraction=DKGE_DAILY_MIN_FRACTION,
+                  daily_flag_missing_days=DKGE_DAILY_FLAG_MISSING_DAYS) -> dict:
     """The settings a change-in-KGE result was computed with, so a later
     comparison can tell whether two runs were scored the same way."""
     return {"min_points_per_month": int(min_points_per_month),
             "min_months": int(min_months),
             "min_points_bucket": int(min_points_bucket),
             "alternative": str(alternative),
-            "final_iteration": None if final_iteration is None else int(final_iteration)}
+            "final_iteration": None if final_iteration is None else int(final_iteration),
+            "daily_min_fraction": float(daily_min_fraction),
+            "daily_flag_missing_days": int(daily_flag_missing_days)}
 
 
 def dkge_members_long(results: dict) -> pd.DataFrame:
@@ -1671,7 +2267,7 @@ def dkge_members_long(results: dict) -> pd.DataFrame:
     row (it is kept out of the ensemble distribution elsewhere, so readers
     filter on ``realization != "base"``)."""
     frames = []
-    groups = [DKGE_ALL_GROUP] + [g for g, _p, _l in DKGE_BUCKETS]
+    groups = ALL_DKGE_GROUPS
     for gage in results:
         for group in groups:
             res = _group_result(results, gage, group)

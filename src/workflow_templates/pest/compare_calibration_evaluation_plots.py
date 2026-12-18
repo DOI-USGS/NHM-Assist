@@ -2,7 +2,9 @@
 # # Compare calibration evaluations across PEST++ IES runs
 #
 # Puts the **change in KGE** of several PEST++ IES runs side by side, gage by
-# gage, so you can see which run improved the 5-day streamflow fit more. One run
+# gage, so you can see which run improved the 5-day or daily streamflow fit more.
+# The 5-day and daily streamflow are compared separately, one figure each, for the
+# families the runs have (a run can have either, both or neither). One run
 # is the **source** (`run_dir`); the others are listed in `compare_to`. It reads
 # files that PEST++ IES and the `plot_calibration_evaluation` workflow already
 # wrote and **does not run the model**. The work is done by the functions in
@@ -59,7 +61,8 @@
 #
 # | File | Contents |
 # |---|---|
-# | `compare_dkge_summary.html` | the comparison figure: change in KGE (top row) and final PBIAS (bottom row) for all, high and low flows, one box per run in every gage row |
+# | `compare_dkge_summary.html` | the 5-day comparison figure: change in KGE (top row) and final PBIAS (bottom row) for all, high and low flows, one box per run in every gage row |
+# | `compare_dkge_summary_daily.html` | the same for the daily streamflow targets |
 # | `compare_dkge_by_gage.csv` | per gage and group, each run's base change, ensemble median and percentile, and each run minus the source |
 # | `compare_dkge_all_gages.csv` | the mean over gages, per run and group, over the shared gages and over all the gages each run scored |
 # | `compare_dkge_paired_tests.csv` | per compare run and group, a paired Wilcoxon test against the source across gages |
@@ -82,18 +85,26 @@
 # %% [markdown]
 # ## Parameters (edit these)
 
+# %% [markdown]
+#
+
 # %%
 # The source run: a folder holding the PEST++ IES output (*.pst,
 # *.par_data.csv, *.obs_data.csv, parameters.json) and its
 # calibration_evaluation/ folder.
-run_dir = r"<USER_PATH_HERE>"
+run_dir = r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261203_1226"
+
+
+
 # e.g. run_dir = r"D:\calibration_results\SandyRiver_beta5"
 
 # One or more runs to compare with the source. Runs whose starting parameter
 # values differ from the source's are handled by
 # allow_different_starting_values below.
 compare_to = [
-    r"<USER_PATH_HERE>",
+    r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261202_2152",
+    r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261202_1801",
+    r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261124_0803",
 ]
 # e.g. compare_to = [
 #     r"D:\calibration_results\SandyRiver_beta4",
@@ -124,6 +135,11 @@ eval_subdir = "calibration_evaluation"
 dkge_min_points_per_month = 3
 dkge_min_months = 12
 dkge_min_points_bucket = 30
+# Daily streamflow: a month-year is dropped when fewer than this fraction of its
+# days have a value, and a kept month with more than this many days missing is
+# flagged (plot_calibration_evaluation defaults).
+dkge_daily_min_fraction = 0.5
+dkge_daily_flag_missing_days = 3
 
 # Paired Wilcoxon test across gages, compare run vs source: "two-sided" (the
 # runs differ), or "greater" (the compare run improved more than the source).
@@ -157,7 +173,9 @@ if not compare_to:
     raise SystemExit("compare_to is empty: list at least one run to compare with the source.")
 out_dir = pl.Path(out_dir) if out_dir else run_dir / ccmp.COMPARISON_SUBDIR
 settings = ce.dkge_settings(
-    dkge_min_points_per_month, dkge_min_months, dkge_min_points_bucket, compare_alternative
+    dkge_min_points_per_month, dkge_min_months, dkge_min_points_bucket, compare_alternative,
+    daily_min_fraction=dkge_daily_min_fraction,
+    daily_flag_missing_days=dkge_daily_flag_missing_days,
 )
 
 # %% [markdown]
@@ -172,7 +190,7 @@ settings = ce.dkge_settings(
 #   parameters that differ are listed below the table, summarized by
 #   parameter type, and every one is in `compare_starting_value_differences.csv`.
 # - **`observed_5day`** (warning only; the run is still compared):
-#   - `same`: the observed 5-day targets match the source's exactly.
+#   - `same`: the observed 5-day and daily targets match the source's exactly.
 #   - `same values, different targets`: every target the two runs share has
 #     the same value, but one run has targets the other does not, usually
 #     because the runs were calibrated to different gages. Gages scored in
@@ -201,7 +219,7 @@ for _, row in checks.iterrows():
     elif row["message"]:
         con.print(f"[bold yellow]WARNING[/bold yellow] {row['label']}: {row['message']}")
     else:
-        con.print(f"[green]OK[/green] {row['label']}: same starting values and observed 5-day targets.")
+        con.print(f"[green]OK[/green] {row['label']}: same starting values and observed 5-day/daily targets.")
 
 if not start_differences.empty:
     print("\nParameters whose starting value (parval1) differs from the source, by parameter type")
@@ -265,7 +283,9 @@ for r in runs[1:]:
 #    $= \mathrm{KGE}_{\text{final base}} - \mathrm{KGE}_{\text{prior base}}$, and
 #    the same change for every member of its final ensemble. The three groups
 #    are the same as in the evaluation: all flows (KGE on the continuous monthly
-#    series) and high and low flows (KGE on the 5-day points of each bucket).
+#    series) and high and low flows (KGE on the 5-day points of each bucket),
+#    for the 5-day targets and, separately, for the daily targets (`group`
+#    `streamflow_daily`, `streamflow_daily_high`, `streamflow_daily_low`).
 #    When the runs share starting values, they share the prior base, so the
 #    difference between two runs' changes is the difference between their
 #    final fits. For a run tagged **"(different start)"** this does not hold:
@@ -370,10 +390,16 @@ display(result["by_gage"][cols].round(3))
 con.print(f"[green]Wrote[/green] {', '.join(p.name for p in result['paths'].values())} to {out_dir}")
 
 # %% [markdown]
-# ## Comparison figure
+# ## Comparison figures
+#
+# One per streamflow family the runs have: 5-day first, then daily.
 
 # %%
-result["figure"].show()
+if not result["figures"]:
+    con.print("[bold yellow]No run has 5-day or daily streamflow scores; no comparison "
+              "figure.[/bold yellow]")
+for _fig in result["figures"].values():
+    _fig.show()
 
 # %% [markdown]
 # ## Other calibration targets
@@ -394,6 +420,10 @@ result["figure"].show()
 # | `swe_monthly` | SWE, inches | PBIAS (%) |
 # | `recharge_ann`, `soil_moist_ann`, `soil_moist_mean_mon` | normalized 0-1 within each HRU | mean error |
 #
+# - `actet_mean_mon` and `soil_moist_mean_mon` are no longer observation groups in the
+#   control file. They are derived here from the monthly groups `actet_mon` and
+#   `soil_moist_mon`: for each HRU and calendar month, the mean over the calibration
+#   years, taken per realization for the simulated and observed ensembles.
 # - **PBIAS** $= 100 \times \sum (O - S) / \sum O$, the same convention as above
 #   and as notebook 6: **positive means the model is too low**, negative too
 #   high. For SWE the summer zeros add nothing to either sum, so it is

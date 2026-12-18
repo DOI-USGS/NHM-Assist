@@ -35,12 +35,28 @@ from assist.pest.build_calibrated_paramfiles import detect_case
 EVAL_SUBDIR = "calibration_evaluation"
 COMPARISON_SUBDIR = "calibration_comparison"
 COMPARISON_HTML = "compare_dkge_summary.html"
+COMPARISON_HTML_DAILY = "compare_dkge_summary_daily.html"
+COMPARISON_FILES = {ce.FIVEDAY_KEY: COMPARISON_HTML, ce.DAILY_KEY: COMPARISON_HTML_DAILY}
 COMPARISON_TABLE_CSV = "compare_dkge_by_gage.csv"
 COMPARISON_TESTS_CSV = "compare_dkge_paired_tests.csv"
 COMPARISON_COMBINED_CSV = "compare_dkge_all_gages.csv"
 COMPARISON_CHECKS_CSV = "compare_run_checks.csv"
 COMPARISON_START_DIFF_CSV = "compare_starting_value_differences.csv"
-GROUPS = [ce.DKGE_ALL_GROUP] + [g for g, _p, _l in ce.DKGE_BUCKETS]
+GROUPS = [ce.DKGE_ALL_GROUP] + [g for g, _p, _l in ce.DKGE_BUCKETS]   # 5-day groups
+
+
+def groups_present(runs: list) -> list:
+    """Every change-in-KGE group (5-day and daily, in
+    :data:`assist.pest.calibration_evaluation.ALL_DKGE_GROUPS` order) that at
+    least one run has rows for."""
+    have = {str(g) for r in runs for g in r.table["group"]}
+    return [g for g in ce.ALL_DKGE_GROUPS if g in have]
+
+
+def families_present(runs: list) -> list:
+    """The event families (5-day, daily) that at least one run was scored for."""
+    have = groups_present(runs)
+    return [f for f in ce.EVENT_FAMILIES if f in have]
 RUN_COLORS = ["#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e", "#8c564b",
               "#e377c2", "#17becf"]
 
@@ -159,14 +175,14 @@ def summarize_start_differences(diffs: pd.DataFrame) -> pd.DataFrame:
 
 
 def read_fiveday_obs(run_dir) -> pd.Series:
-    """Observed value (``obsval``) of every 5-day streamflow target, from the
-    run's ``<case>.obs_data.csv``. These are the observed ``base`` values the
-    change in KGE is scored against."""
+    """Observed value (``obsval``) of every 5-day and daily streamflow target,
+    from the run's ``<case>.obs_data.csv``. These are the observed ``base``
+    values the change in KGE is scored against."""
     run_dir = pl.Path(run_dir)
     case = detect_case(run_dir)
     df = pd.read_csv(run_dir / f"{case}.obs_data.csv", usecols=["obsnme", "obsval"],
                      low_memory=False)
-    df = df[df["obsnme"].astype(str).str.startswith("streamflow_5day")]
+    df = df[df["obsnme"].astype(str).str.startswith(("streamflow_5day", "streamflow_daily"))]
     return pd.Series(df["obsval"].astype(float).values, index=df["obsnme"].astype(str))
 
 
@@ -184,7 +200,7 @@ def check_runs(source_dir, compare_to, labels=None,
     a list, a :func:`starting_value_differences` table for each differing run
     is appended to it.
 
-    **Observed 5-day values (warning only).** If the observed 5-day targets
+    **Observed 5-day/daily values (warning only).** If the observed 5-day targets
     differ, the two runs' changes were scored against different observations,
     which is reported but does not exclude the run.
 
@@ -252,13 +268,13 @@ def check_runs(source_dir, compare_to, labels=None,
                 if c["n_differ"]:
                     row["observed_5day"] = "DIFFERENT"
                     msgs.append(
-                        f"Observed 5-day values differ from the source at {c['n_differ']} "
+                        f"Observed 5-day/daily values differ from the source at {c['n_differ']} "
                         f"of {c['n_common']} shared targets, so its change in KGE is "
                         f"scored against different observations.")
                 elif c["only_in_ref"] or c["only_in_other"]:
                     row["observed_5day"] = "same values, different targets"
                     msgs.append(
-                        f"Observed 5-day values match on the {c['n_common']} shared "
+                        f"Observed 5-day/daily values match on the {c['n_common']} shared "
                         f"targets, but the target sets differ: {c['only_in_ref']} only "
                         f"in the source, {c['only_in_other']} only in this run "
                         f"(gages only in the source: {len(src_g - oth_g)}, only in this "
@@ -302,7 +318,10 @@ def _read_outputs(folder: pl.Path):
 
 
 def _settings_match(found: dict, wanted: dict) -> bool:
-    keys = ("min_points_per_month", "min_months", "min_points_bucket")
+    """Outputs written before the daily settings existed have no daily keys, so
+    they do not match and are recomputed (they would also lack daily scores)."""
+    keys = ("min_points_per_month", "min_months", "min_points_bucket",
+            "daily_min_fraction", "daily_flag_missing_days")
     return all(found.get(k) == wanted.get(k) for k in keys)
 
 
@@ -350,11 +369,17 @@ def load_run_dkge(run_dir, label: str, settings: dict, work_dir,
         min_points_per_month=settings["min_points_per_month"],
         min_months=settings["min_months"],
         alternative=settings.get("alternative", ce.DKGE_ALTERNATIVE),
-        min_points_bucket=settings["min_points_bucket"])
+        min_points_bucket=settings["min_points_bucket"],
+        daily_min_fraction=settings.get("daily_min_fraction", ce.DKGE_DAILY_MIN_FRACTION),
+        daily_flag_missing_days=settings.get("daily_flag_missing_days",
+                                             ce.DKGE_DAILY_FLAG_MISSING_DAYS))
     used = ce.dkge_settings(settings["min_points_per_month"], settings["min_months"],
                             settings["min_points_bucket"],
                             settings.get("alternative", ce.DKGE_ALTERNATIVE),
-                            td.final_iteration)
+                            td.final_iteration,
+                            settings.get("daily_min_fraction", ce.DKGE_DAILY_MIN_FRACTION),
+                            settings.get("daily_flag_missing_days",
+                                         ce.DKGE_DAILY_FLAG_MISSING_DAYS))
     out = pl.Path(work_dir) / label
     ce.write_dkge_outputs(out, table, wil, results, used)
     table, members, wil = _read_outputs(out)
@@ -461,7 +486,7 @@ def comparison_combined(runs: list) -> pd.DataFrame:
     in the figure) and over all the gages each run scored
     (``gage_set = "all scored"``, the run's own all-gages number)."""
     rows = []
-    for g in GROUPS:
+    for g in groups_present(runs):
         shared = shared_gages(runs, g)
         for r in runs:
             for gage_set, gl in (("shared", shared), ("all scored", None)):
@@ -487,7 +512,7 @@ def paired_tests(runs: list, alternative: str = "two-sided") -> pd.DataFrame:
     src = runs[0]
     rows = []
     for r in runs[1:]:
-        for g in GROUPS:
+        for g in groups_present(runs):
             a = src.table[src.table["group"] == g].set_index("gage")["median_dkge"]
             b = r.table[r.table["group"] == g].set_index("gage")["median_dkge"]
             d = (b - a).dropna()
@@ -521,15 +546,16 @@ def legend_name(run) -> str:
     return run.label + (DIFFERENT_START_TAG if getattr(run, "different_start", False) else "")
 
 
-def gage_order(runs: list) -> list:
+def gage_order(runs: list, family: str = ce.FIVEDAY_KEY) -> list:
     """Gage order used by the comparison figures (bottom to top): the source
-    run's all-flows median change in KGE, then gages the source did not score."""
-    allg = runs[0].table[runs[0].table["group"] == ce.DKGE_ALL_GROUP]
+    run's all-flows median change in KGE for ``family``, then gages the source
+    did not score."""
+    allg = runs[0].table[runs[0].table["group"] == family]
     order = allg.sort_values("median_dkge", na_position="first")["gage"].astype(str).tolist()
     return order + sorted({str(g) for r in runs for g in r.table["gage"]} - set(order))
 
 
-def _label_final_kge(fig, runs, rows, shared, pos) -> None:
+def _label_final_kge(fig, runs, rows, shared, pos, groups=GROUPS) -> None:
     """Write each run's final KGE of the base realization as small text in a
     column at the right edge of every change-in-KGE panel, level with that
     run's box, in the run's colour. The ``shared gages (mean)`` row gets the
@@ -539,7 +565,7 @@ def _label_final_kge(fig, runs, rows, shared, pos) -> None:
     A second KGE axis along the top is not possible: final KGE = prior KGE +
     change, and the prior KGE differs from gage to gage, so the same position
     on the change axis means a different KGE in every row."""
-    for c, group in enumerate(GROUPS, start=1):
+    for c, group in enumerate(groups, start=1):
         vals = []
         for r in runs:
             m = r.members[r.members["group"] == group]["dkge"].dropna()
@@ -576,8 +602,10 @@ def _label_final_kge(fig, runs, rows, shared, pos) -> None:
         fig.update_xaxes(range=[lo - 0.04 * span, hi + 0.42 * span], row=1, col=c)
 
 
-def build_comparison_figure(runs: list, tests: pd.DataFrame = None) -> go.Figure:
-    """Two rows of three panels (all, high and low flows).
+def build_comparison_figure(runs: list, tests: pd.DataFrame = None,
+                            family: str = ce.FIVEDAY_KEY) -> go.Figure:
+    """Two rows of three panels (all, high and low flows) for one event
+    ``family`` (5-day or daily streamflow).
 
     **Top row, change in KGE.** Each gage row holds one box per run, stacked
     and coloured by run, of the ensemble members' change in KGE, with that
@@ -595,8 +623,10 @@ def build_comparison_figure(runs: list, tests: pd.DataFrame = None) -> go.Figure
     gages scored in every run (so all runs are averaged over the same gages).
     Gages are ordered by the source run's all-flows median change in KGE;
     gages the source did not score come last."""
+    GROUPS = ce.dkge_groups(family)  # noqa: N806 (local: the groups of this family)
+    flab = ce.EVENT_LABELS.get(family, family)
     src = runs[0]
-    order = gage_order(runs)
+    order = gage_order(runs, family)
     rows = [SHARED_LABEL] + order                  # row 0 is drawn at the bottom
     shared = {g: shared_gages(runs, g) for g in GROUPS}
     k = len(runs)
@@ -665,7 +695,7 @@ def build_comparison_figure(runs: list, tests: pd.DataFrame = None) -> go.Figure
                         row=fig_row, col=c)
 
     draw("dkge", 1, "+.2f")
-    _label_final_kge(fig, runs, rows, shared, pos)
+    _label_final_kge(fig, runs, rows, shared, pos, groups=GROUPS)
     if has_pbias:
         draw("pbias", 2, "+.1f")
         # prior base PBIAS: one gray marker per gage row (shared by all runs).
@@ -737,7 +767,8 @@ def build_comparison_figure(runs: list, tests: pd.DataFrame = None) -> go.Figure
             f"measured from its own prior base, so it is not a like-for-like "
             f"comparison</span>" if any_diff else "")
     fig.update_layout(
-        title=(f"Change in KGE and final PBIAS, compared across runs ({labels}){note}<br>"
+        title=(f"Change in KGE and final PBIAS, {flab} streamflow, compared across runs "
+               f"({labels}){note}<br>"
                f"<sup>box = ensemble, diamond = base realization, one colour per run; "
                f"right-hand labels = final KGE of each run's base; "
                f"{prior_txt}; bottom row of each panel = mean over the "
@@ -752,8 +783,10 @@ def build_comparison_figure(runs: list, tests: pd.DataFrame = None) -> go.Figure
 def write_comparison(out_dir, runs: list, checks: pd.DataFrame,
                      alternative: str = "two-sided",
                      start_differences: pd.DataFrame = None) -> dict:
-    """Write the comparison figure and tables to ``out_dir``. Returns the
-    tables and the paths written. ``start_differences`` (from
+    """Write the comparison figures (one per event family present:
+    ``compare_dkge_summary.html`` for 5-day, ``compare_dkge_summary_daily.html``
+    for daily) and tables to ``out_dir``. Returns the tables and the paths
+    written. ``start_differences`` (from
     :func:`starting_value_differences`), when given and not empty, is written
     to ``compare_starting_value_differences.csv``."""
     out_dir = pl.Path(out_dir)
@@ -761,15 +794,17 @@ def write_comparison(out_dir, runs: list, checks: pd.DataFrame,
     by_gage = comparison_by_gage(runs)
     combined = comparison_combined(runs)
     tests = paired_tests(runs, alternative=alternative) if len(runs) > 1 else pd.DataFrame()
-    fig = build_comparison_figure(runs, tests)
-    paths = {
-        "figure": out_dir / COMPARISON_HTML,
+    figures = {fam: build_comparison_figure(runs, tests, family=fam)
+               for fam in families_present(runs)}
+    paths = {f"figure {ce.EVENT_LABELS[fam]}": out_dir / COMPARISON_FILES[fam] for fam in figures}
+    paths.update({
         "by_gage": out_dir / COMPARISON_TABLE_CSV,
         "combined": out_dir / COMPARISON_COMBINED_CSV,
         "tests": out_dir / COMPARISON_TESTS_CSV,
         "checks": out_dir / COMPARISON_CHECKS_CSV,
-    }
-    fig.write_html(str(paths["figure"]), include_plotlyjs="cdn")
+    })
+    for fam, f in figures.items():
+        f.write_html(str(out_dir / COMPARISON_FILES[fam]), include_plotlyjs="cdn")
     by_gage.to_csv(paths["by_gage"])
     combined.to_csv(paths["combined"], index=False)
     tests.to_csv(paths["tests"], index=False)
@@ -777,5 +812,8 @@ def write_comparison(out_dir, runs: list, checks: pd.DataFrame,
     if start_differences is not None and len(start_differences):
         paths["start_differences"] = out_dir / COMPARISON_START_DIFF_CSV
         start_differences.to_csv(paths["start_differences"], index=False)
-    return {"figure": fig, "by_gage": by_gage, "combined": combined, "tests": tests,
-            "paths": paths}
+    # "figure" is the first family's figure (5-day when present), for callers
+    # that show one; "figures" holds every family's.
+    first = next(iter(figures.values()), None)
+    return {"figure": first, "figures": figures, "by_gage": by_gage, "combined": combined,
+            "tests": tests, "paths": paths}

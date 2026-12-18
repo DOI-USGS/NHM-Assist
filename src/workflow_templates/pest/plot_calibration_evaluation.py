@@ -16,14 +16,30 @@
 # | red solid line | **sim** `base`: the final-iteration base |
 # | red dashed line | **sim** `starting`: the iteration-0 base (pre-calibration) |
 # | red band + thin red lines | sim 5th-95th percentile range across the final-iteration ensemble |
+# | orange background tint | **zero-weighted** daily streamflow: the days notebook 01 excluded as driver/observation conflicts (daily plot), and the months whose monthly mean was computed without those days (monthly streamflow plot and the monthly panel of `calib_eval_dkge_daily_<gage>.html`) |
+#
+# Zero-weighted daily targets are still drawn (PEST++ reports their simulated
+# values), but they are left out of every daily score: the daily KGE box, the
+# daily change in KGE (`dkge_metrics.csv`), and the daily summaries. A month
+# dropped from the monthly targets (fewer than half its days left) has no point
+# in the monthly plot. The tint comes from the weights in the run's
+# `<case>.obs_data.csv`, stored in `calib_eval_targets.nc`; archives written
+# before this have no weights and no tint. The run-comparison figures in
+# `compare_calibration_evaluation_plots` have no time axis, so they have no tint,
+# but they use the same scores, so zero-weighted days are left out there too.
 #
 # Every element is a separate **legend entry you can click to toggle on and
 # off** (double-click isolates one). The observed/sim base lines, percentile
 # lines and bands all **break at the gaps** between calibration years, so
 # nothing is drawn across the missing validation (even) water years. In the
-# combined 5-day plot the observed base dots take a **different black marker
-# shape for each signature group** (color is not used), and a **prior panel**
-# (iteration 0, same style) is stacked above the calibrated one.
+# combined 5-day and daily plots the observed base dots take a **different black
+# marker shape for each signature group** (color is not used), and a **prior
+# panel** (iteration 0, same style) is stacked above the calibrated one.
+#
+# A run can have 5-day streamflow targets, daily ones, both or neither (the
+# `streamflow` choice in `project_config/basin_target_choices.yaml`, notebook
+# 01). Every 5-day or daily section below runs for the families present and
+# says so when one is absent; the other targets are plotted either way.
 #
 # ## Output files (written to `out_dir`)
 #
@@ -32,17 +48,30 @@
 # | `calib_eval_targets.nc` | the extracted sim and obs vectors, so the plots can be rebuilt without re-reading the ensembles |
 # | `<gage>/calib_eval_<group>_<gage>.html` | one interactive plot per gage per target group |
 # | `<gage>/calib_eval_dkge_5day_<gage>.html` | the change-in-KGE figure for a gage with 5-day targets |
-# | `dkge_metrics.csv` | the change in continuous monthly KGE for every gage with 5-day targets |
+# | `<gage>/calib_eval_dkge_daily_<gage>.html` | the same for daily targets, plus the scored monthly series (open markers = months with more than `dkge_daily_flag_missing_days` days missing) |
+# | `dkge_metrics.csv` | the change in continuous monthly KGE for every gage with 5-day or daily targets |
 # | `dkge_wilcoxon.csv` | the Wilcoxon signed-rank test on the per-gage median change |
-# | `calib_eval_dkge_summary.html` | the change in KGE for all gages in one figure |
+# | `calib_eval_dkge_summary.html` | the 5-day change in KGE for all gages in one figure |
+# | `calib_eval_dkge_summary_daily.html` | the same for daily |
 # | `calib_eval_targets_summary.html` | the final fit (PBIAS or mean error) to every other target group, all gages in one figure |
+# | `calib_eval_targets_summary_cal_gages.html` | the same figure for the calibration gages only (gages with a streamflow target) |
+# | `calib_eval_5day_summary.html` | 5-day streamflow PBIAS and KGE of every calibrated and prior member, for `fiveday_eval_gages` |
+# | `calib_eval_5day_members.csv` | the values behind that figure, one row per gage, ensemble and member |
+# | `calib_eval_daily_summary.html`, `calib_eval_daily_members.csv` | the same for daily streamflow |
 # | `target_metrics_by_gage.csv` | per gage and target group: base and prior values, ensemble median and 5th/95th percentiles |
 # | `target_metrics_all_gages.csv` | the mean over gages per target group, signed and absolute |
 # | `target_metrics_members.csv` | every realization's value, per gage and target group |
+# | `target_metrics_prior_members.csv` | the same for the prior (iteration-0) ensemble |
 #
 # The plot groups are `actet_mean_mon`, `recharge_ann`, `soil_moist_ann`,
 # `soil_moist_mean_mon`, `runoff_mon`, `swe_monthly`, `streamflow_mon`,
-# `streamflow_mean_mon`, and the combined `streamflow_5day` plot.
+# `streamflow_mean_mon`, and the combined `streamflow_5day` and `streamflow_daily`
+# plots.
+#
+# `actet_mean_mon` and `soil_moist_mean_mon` are no longer observation groups in the
+# control file. They are derived here from the monthly groups `actet_mon` and
+# `soil_moist_mon`: for each HRU and calendar month, the mean over the calibration
+# years, taken per realization for the simulated and observed ensembles.
 #
 # ## Where the values come from (key policy)
 #
@@ -59,13 +88,15 @@
 #   the gage's own segment plus every segment upstream of it, found from the
 #   run's own `parameters.json`. The same HRUs are used for sim and obs.
 # - **Streamflow targets** already end in the gage id and are selected directly.
-# - **5-day streamflow** is one combined plot per gage, so the 5-day record
-#   reads as a continuous time series. Every `streamflow_5day_*` signature group
-#   (low, ex_low, pulse, small, large; ascending and descending) is on the same
-#   axis. **Observed base dots take a different black marker shape per signature
+# - **5-day and daily streamflow** each get one combined plot per gage, so the
+#   record reads as a continuous time series. Every `streamflow_5day_*` (or
+#   `streamflow_daily_*`) signature group (low, ex_low, pulse, small, large;
+#   ascending and descending) is on the same axis. The daily plot has about 5
+#   times the points (up to about 8,400 per gage, a 7-8 MB file); its lines and
+#   dots are drawn with WebGL so zooming stays quick. **Observed base dots take a different black marker shape per signature
 #   group** (no color); the base line, band and simulated series are the same
 #   as every other plot and run across every date.
-# - **The 5-day plot is a two-panel stack** sharing the x and y axes (zooming
+# - **The 5-day and daily plots are two-panel stacks** sharing the x and y axes (zooming
 #   one zooms both). The **bottom** panel is the calibrated plot described
 #   above. The **top** panel is the **prior** in the same style: its red solid
 #   line is the iteration-0 `base` and its red band is the 5th-95th percentile
@@ -88,7 +119,9 @@
 # 1. Edit the parameters cell and run the notebook top to bottom.
 # 2. Read the **Run summary** and **Checks and warnings**. The 5-day check
 #    matters: a run made with an older `forward_run.py` has misaligned 5-day
-#    simulated values, and those two plots should not be trusted.
+#    simulated values, and those plots should not be trusted. Forward runs that
+#    write the streamflow from the observation index files (`<family>_obs_index.csv`)
+#    cannot have the problem.
 # 3. Open the HTML files in `out_dir`, or use the preview cell at the end.
 
 # %% [markdown]
@@ -97,7 +130,7 @@
 # %%
 # Folder holding the PEST++ IES output (*.pst, *.obs.csv, *.obs_data.csv,
 # *.obs+noise.csv, parameters.json).
-run_dir = r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261123_1255"
+run_dir = r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261203_1226"
 # e.g. run_dir = r"D:\calibration_results\SandyRiver_beta5"
 
 # PEST++ case name. None = taken from the .pst file in run_dir.
@@ -126,6 +159,12 @@ gages = None
 # Gage to preview inline at the end. None = the first gage with a streamflow target.
 preview_gage = None
 
+# Gages for the 5-day and daily streamflow summaries (PBIAS and KGE,
+# calibrated vs prior ensemble), top to bottom. None = every gage with a
+# streamflow target.
+fiveday_eval_gages = None
+# e.g. fiveday_eval_gages = ["14138400", "14134000", "14138800"]
+
 # Change-in-KGE metric (5-day streamflow, continuous monthly KGE). The 5-day
 # points are averaged to one value per month-year; a month-year is kept only if
 # it has at least this many valid 5-day points (a full month holds about 6), and
@@ -135,9 +174,19 @@ dkge_min_months = 12
 # Wilcoxon alternative across gages: "two-sided" (the median change differs from
 # zero), or "greater" (the median change is positive, i.e. calibration helped).
 dkge_alternative = "two-sided"
-# High- and low-flow buckets are scored on their 5-day points directly; a bucket
-# needs at least this many valid points at a gage to get a score.
+# High- and low-flow buckets are scored on their 5-day (or daily) points
+# directly; a bucket needs at least this many valid points at a gage to get a
+# score.
 dkge_min_points_bucket = 30
+
+# Daily streamflow, all-flows score: the daily targets are averaged to one value
+# per month-year. A month-year is dropped when fewer than this fraction of its
+# calendar days have a value (0.5 = fewer than half). A kept month with more
+# than dkge_daily_flag_missing_days days missing is still scored, but drawn with
+# an OPEN marker in the daily change-in-KGE figure. dkge_min_months applies as
+# for 5-day.
+dkge_daily_min_fraction = 0.5
+dkge_daily_flag_missing_days = 3
 
 # %% [markdown]
 # ## Setup
@@ -230,8 +279,10 @@ display(group_counts.rename("n_obs").to_frame())
 #   values time-outer while labelling them gage-outer, so each simulated 5-day
 #   value sat under the wrong gage/date and the simulated series oscillated
 #   instead of tracking the observed one. The fixed script transposes the array
-#   to `(poi_gages, time)` first. This check reads the run folder's own
-#   `forward_run.py`.
+#   to `(poi_gages, time)` first. A forward run that writes the streamflow from
+#   the observation index files notebook 01 ships (`<family>_obs_index.csv`)
+#   reads the gage and date of every row, so it cannot have the problem. This
+#   check reads the run folder's own `forward_run.py`.
 
 # %%
 names_check = ce.check_ensemble_names(run_dir, case, iteration)
@@ -252,6 +303,12 @@ elif five_day == "no_forward_run":
     warns.append("No forward_run.py in the run folder, so 5-day alignment could not be checked.")
 elif five_day == "no_5day_block":
     warns.append("forward_run.py has no streamflow_5day block; there are no 5-day plots to check.")
+families_in_run = [f for f in ce.EVENT_FAMILIES
+                   if obs_data["obgnme"].map(ce.event_family).eq(f).any()]
+for _f in ce.EVENT_FAMILIES:
+    if _f not in families_in_run:
+        con.print(f"[yellow]Note:[/yellow] this run has no {ce.EVENT_LABELS[_f]} streamflow "
+                  f"targets; the {ce.EVENT_LABELS[_f]} plots and scores are skipped.")
 if iteration != 3:
     warns.append(
         f"Iteration used is {iteration}, not 3 (the usual). Fine if the run "
@@ -297,9 +354,12 @@ display(pd.DataFrame(plan, columns=["label", "parameter iteration", "realization
 # Reads the ensembles and writes `calib_eval_targets.nc` in `out_dir`. It keeps
 # the `starting` and `base` realizations for the sim lines, the **full**
 # obs+noise ensemble for the observed band, and the **full** final-iteration
-# simulated ensemble for the sim band and the change-in-KGE metric. Writing
-# both full ensembles makes the archive larger (a few hundred MB) but means the
-# plots and metric never need to re-read the PEST csvs.
+# simulated ensemble for the sim band and the change-in-KGE metric, and the
+# full **iteration-0** ensemble for the 5-day and daily targets (the prior
+# panels and prior members). Writing the full ensembles makes the archive
+# larger (several hundred MB; the daily prior ensemble alone is about
+# 8 bytes x realizations x daily targets, roughly 180 MB for 500 x 44,000) but
+# means the plots and metric never need to re-read the PEST csvs.
 
 # %%
 targets_path = ce.extract_targets(
@@ -329,10 +389,12 @@ written = ce.plot_calibration_evaluation(
     min_months=dkge_min_months,
     alternative=dkge_alternative,
     min_points_bucket=dkge_min_points_bucket,
+    daily_min_fraction=dkge_daily_min_fraction,
+    daily_flag_missing_days=dkge_daily_flag_missing_days,
 )
 
 # %% [markdown]
-# ## Change-in-KGE metric (5-day streamflow)
+# ## Change-in-KGE metric (5-day and daily streamflow)
 #
 # One number per gage that says whether calibration improved the fit to the
 # 5-day streamflow targets, plus where the **base** realization sits among the
@@ -360,6 +422,9 @@ written = ce.plot_calibration_evaluation(
 #
 # ### How the value is calculated, step by step
 #
+# The steps below are written for the 5-day targets. **Daily targets are scored
+# the same way, separately**, with the differences listed after the steps.
+#
 # For one gage, and separately for every realization being scored:
 #
 # 1. **Collect the 5-day points.** Take every `streamflow_5day_*` target for the
@@ -383,6 +448,26 @@ written = ce.plot_calibration_evaluation(
 # 6. **Take the change.** $\Delta\mathrm{KGE} = \mathrm{KGE}_{\text{realization}} - \mathrm{KGE}_{\text{prior base}}$.
 #    Positive means the calibrated model fits the monthly hydrograph better
 #    than the pre-calibration model did.
+#
+# ### Daily targets: what differs
+#
+# The daily score (`group` = `streamflow_daily`, and the buckets
+# `streamflow_daily_high` / `streamflow_daily_low`) follows the same steps on the
+# `streamflow_daily_*` targets, except:
+#
+# - **Step 3, which months count.** The monthly value is the mean of the daily
+#   targets in that month. A month-year is **dropped when fewer than half of its
+#   calendar days have a value** (`dkge_daily_min_fraction = 0.5`), instead of
+#   the 5-day `dkge_min_points_per_month` rule. Notebook 01 writes no target for
+#   a day without observed flow, so a missing day is a day without a target.
+# - **Flagged months.** A kept month with **more than
+#   `dkge_daily_flag_missing_days` (3) days missing** is still scored, but drawn
+#   with an **open marker** in the bottom panel of
+#   `calib_eval_dkge_daily_<gage>.html`, which shows the base's scored monthly
+#   series (observed, prior base, final base). Hover a marker for the number of
+#   days with data and missing.
+# - **Buckets** are scored on the daily points of each bucket, with the same
+#   `dkge_min_points_bucket` minimum (30 points, about one month of days).
 #
 # This is the same kind of monthly KGE as the "Monthly" column of the
 # streamflow statistics table in notebook 6, with two differences: notebook 6
@@ -488,7 +573,16 @@ written = ce.plot_calibration_evaluation(
 #
 # - **5-day plot.** The prior panel shows the base's prior KGE. The calibrated
 #   panel shows the base's change, its prior → final KGE, its percentile, and
-#   the ensemble median (all flows).
+#   the ensemble median (all flows, monthly KGE).
+# - **Daily plot.** The same boxes, but with the **daily KGE**: KGE on every
+#   daily point where the observed value, the member and the prior base all
+#   have a value (at least `dkge_min_points_bucket` points), with no monthly
+#   averaging. The monthly KGE of the daily targets (the `streamflow_daily`
+#   score above) is in `calib_eval_dkge_daily_<gage>.html`.
+# - **Monthly streamflow plot (`streamflow_mon`).** A box with the **monthly
+#   KGE** on the gage's monthly streamflow targets themselves: the base's
+#   prior → final KGE and change, its percentile, and the ensemble median (at
+#   least `dkge_min_months` months). This is not in `dkge_metrics.csv`.
 # - **`calib_eval_dkge_5day_<gage>.html`.** Left: a histogram of the ensemble's
 #   change with lines at zero, the ensemble median and the base. Right: the
 #   base's KGE, $r$, $\alpha$ and $\beta$, prior vs final, so you can see which
@@ -538,7 +632,13 @@ dkge_table, dkge_wilcoxon, dkge_results = ce.collect_dkge_metrics(
     min_months=dkge_min_months,
     alternative=dkge_alternative,
     min_points_bucket=dkge_min_points_bucket,
+    daily_min_fraction=dkge_daily_min_fraction,
+    daily_flag_missing_days=dkge_daily_flag_missing_days,
 )
+dkge_families = ce.families_scored(dkge_results)
+if not dkge_families:
+    con.print("[bold yellow]No gage has 5-day or daily streamflow targets; there is no "
+              "change in KGE to report.[/bold yellow]")
 display(dkge_table.set_index(["gage", "group"]))
 print("Wilcoxon signed-rank test on the per-gage median change, per group")
 display(dkge_wilcoxon.set_index("group"))
@@ -556,25 +656,34 @@ display(dkge_combined.round(3))
 # ### Worked example for one gage
 #
 # The intermediate values behind one gage's `base_dkge`, so the number can be
-# checked by hand. The gage is `preview_gage` (or the first gage with a 5-day
-# score). The first table is the scored monthly series from steps 3-4 (the
+# checked by hand, for each family present (5-day, daily). The gage is
+# `preview_gage` (or the first gage with a score). The first table is the scored
+# monthly series from steps 3-4 (the
 # first and last few month-years). The second is the KGE and its components
 # from step 5. Recomputing KGE from the `r`, `alpha` and `beta` rows with the
 # formula above reproduces the `KGE` row, and `final − prior` in that row is
 # `base_dkge`.
 
 # %%
-scored = [g for g, r in dkge_results.items() if np.isfinite(r["base_dkge"])]
-ex_gage = str(preview_gage) if preview_gage and str(preview_gage) in scored else (scored[0] if scored else None)
-if ex_gage is None:
-    con.print("[bold yellow]No gage has a 5-day change-in-KGE score; nothing to show.[/bold yellow]")
-else:
-    ex = dkge_results[ex_gage]
+for fam in ce.EVENT_FAMILIES:
+    flab = ce.EVENT_LABELS[fam]
+    scored = [g for g, r in dkge_results.items()
+              if fam in r and np.isfinite(r[fam]["base_dkge"])]
+    ex_gage = (str(preview_gage) if preview_gage and str(preview_gage) in scored
+               else (scored[0] if scored else None))
+    if ex_gage is None:
+        con.print(f"[bold yellow]No gage has a {flab} change-in-KGE score; nothing to "
+                  f"show.[/bold yellow]")
+        continue
+    ex = dkge_results[ex_gage][fam]
     mb = ex["monthly_base"]
+    con.rule(f"{flab} streamflow, gage {ex_gage}")
     con.print(
         f"Gage {ex_gage}: {ex['n_months']} month-years scored, "
-        f"{int(mb['n_points'].sum())} 5-day points, "
+        f"{int(mb['n_points'].sum())} {flab} points, "
         f"{mb.index.min():%Y-%m} to {mb.index.max():%Y-%m}"
+        + (f", {int(mb['flagged'].sum())} months with more than "
+           f"{ex['flag_missing_days']} days missing" if "flagged" in mb.columns else "")
     )
     print("Monthly means used in the score (cfs), first and last 6 month-years")
     display(pd.concat([mb.head(6), mb.tail(6)]).round(2))
@@ -591,7 +700,7 @@ else:
 # %% [markdown]
 # ## Other calibration targets: final fit
 #
-# The change in KGE above scores only the 5-day streamflow. This section
+# The change in KGE above scores only the 5-day and daily streamflow. This section
 # scores every other calibration target group on its **final fit**, with one
 # statistic per group, for every plotted gage. It is the single-run version of
 # the "Other calibration targets" figure in `compare_calibration_evaluation_plots`
@@ -607,6 +716,10 @@ else:
 # | `swe_monthly` | SWE, inches | PBIAS (%) |
 # | `recharge_ann`, `soil_moist_ann`, `soil_moist_mean_mon` | normalized 0-1 within each HRU | mean error |
 #
+# - `actet_mean_mon` and `soil_moist_mean_mon` are no longer observation groups in the
+#   control file. They are derived here from the monthly groups `actet_mon` and
+#   `soil_moist_mon`: for each HRU and calendar month, the mean over the calibration
+#   years, taken per realization for the simulated and observed ensembles.
 # - **PBIAS** $= 100 \times \sum (O - S) / \sum O$, the same convention as the
 #   change-in-KGE table and notebook 6: **positive means the model is too
 #   low**, negative too high. For SWE the summer zeros add nothing to either
@@ -632,16 +745,22 @@ else:
 # 4. **Score** the realization (`value`) and the prior base (`prior_value`) on
 #    those points.
 #
-# This is repeated for every member of the final ensemble (the boxes) and for
-# the final `base` realization (the diamonds). The gray open circle is the
-# prior base, so the distance from circle to diamond is how far calibration
-# moved the fit, and which side of 0 it ended on.
+# This is repeated for every member of the final ensemble and for the final
+# `base` realization, and again for every member of the **prior (iteration-0)
+# ensemble** and its `base`, read from `<case>.0.obs.csv` in `run_dir`. Both are
+# scored against the same observed values on the same points.
 #
 # ### Reading the figure
 #
 # - Top row: PBIAS panels. Bottom row: mean-error panels. One row per gage.
+# - Each gage row has two boxes. The **colored box** on top is the calibrated
+#   (final-iteration) ensemble, with the final `base` as a colored diamond. The
+#   **gray box right below it** is the prior (iteration-0) ensemble, with the
+#   prior `base` as a gray diamond. Comparing the two shows how far calibration
+#   moved the whole ensemble, not just the base, and whether it narrowed it.
 # - Gages are in the same order as the change-in-KGE summary (all-flows median
-#   change, bottom to top), followed by gages without a 5-day score.
+#   change, bottom to top; daily when the run has no 5-day targets), followed
+#   by gages without a score.
 # - The bottom row of each panel, **`all gages (mean)`**, averages the signed
 #   value over the gages scored, so a wet gage and a dry gage can cancel. The
 #   table below also gives the mean of the absolute values (`base_abs`,
@@ -649,6 +768,10 @@ else:
 # - HRU targets exist at every HRU, so they are scored at every plotted gage,
 #   including gages with no streamflow target. Nested gages share HRUs, so
 #   their values are not independent.
+# - A second copy, `calib_eval_targets_summary_cal_gages.html`, shows only the
+#   **calibration gages** (the gages with a streamflow target in this run, listed
+#   in the run summary). Its `all gages (mean)` row is the mean over those gages
+#   only, so it differs from the same row in the full figure.
 # - PBIAS has no lower limit. If any value falls below ?300 %, the axis is cut
 #   there and each base value beyond it is drawn as a **left-pointing
 #   triangle** at the edge; hover gives the true value.
@@ -657,31 +780,59 @@ else:
 from assist.pest import calibration_target_comparison as ctc
 
 target_members = ctc.target_metrics_from_targets(td, params, plot_gages)
-target_metrics = {run_dir.name: target_members}
+# Prior (iteration-0) ensemble for the same targets. The archive keeps the prior
+# ensemble for the 5-day and daily streamflow only, so it is read from the run folder.
+_target_names = td.obgnme[td.obgnme.isin(ctc.TARGET_GROUPS)].index
+prior_ens = ce.read_ensemble(run_dir / f"{case}.0.obs.csv").reindex(columns=_target_names)
+target_prior_members = ctc.target_metrics_from_targets(td, params, plot_gages, ensemble=prior_ens)
+del prior_ens
+target_metrics = {run_dir.name: target_members, ctc.PRIOR_LABEL: target_prior_members}
 target_by_gage = ctc.summarize_by_gage(target_metrics)
 target_all_gages = ctc.summarize_all_gages(target_metrics)
 
-dk_all = dkge_table[dkge_table["group"] == ce.DKGE_ALL_GROUP]
+_order_family = dkge_families[0] if dkge_families else ce.FIVEDAY_KEY
+dk_all = dkge_table[dkge_table["group"] == _order_family]
 target_order = dk_all.sort_values("median_dkge", na_position="first")["gage"].astype(str).tolist()
-target_fig = ctc.build_target_figure(target_metrics, target_order)
+target_fig = ctc.build_target_figure(
+    {run_dir.name: target_members}, target_order, prior=target_prior_members
+)
+ctc.add_caption(target_fig, ctc.target_figure_caption())
+
+# Same figure, calibration gages only (gages with a streamflow target).
+_is_cal = lambda df: df[df["gage"].isin(cal_gages)]  # noqa: E731
+target_fig_cal = ctc.build_target_figure(
+    {run_dir.name: _is_cal(target_members)},
+    [g for g in target_order if g in cal_gages],
+    prior=_is_cal(target_prior_members),
+)
+target_fig_cal.update_layout(
+    title_text=target_fig_cal.layout.title.text.replace(
+        f"({run_dir.name})", f"({run_dir.name}, calibration gages only)", 1
+    )
+)
+ctc.add_caption(target_fig_cal, ctc.target_figure_caption(calibration_gages_only=True))
 
 target_paths = {
     "figure": out_dir / ctc.EVAL_TARGETS_HTML,
+    "figure_cal_gages": out_dir / ctc.EVAL_TARGETS_CAL_HTML,
     "by_gage": out_dir / ctc.EVAL_TARGETS_BY_GAGE_CSV,
     "all_gages": out_dir / ctc.EVAL_TARGETS_ALL_GAGES_CSV,
     "members": out_dir / ctc.TARGETS_MEMBERS_CSV,
+    "prior_members": out_dir / ctc.EVAL_TARGETS_PRIOR_MEMBERS_CSV,
 }
 target_fig.write_html(str(target_paths["figure"]), include_plotlyjs="cdn")
+target_fig_cal.write_html(str(target_paths["figure_cal_gages"]), include_plotlyjs="cdn")
 target_by_gage.to_csv(target_paths["by_gage"], index=False)
 target_all_gages.to_csv(target_paths["all_gages"], index=False)
 target_members.to_csv(target_paths["members"], index=False)
+target_prior_members.to_csv(target_paths["prior_members"], index=False)
 
 print("Mean over gages per target group (PBIAS %: + = too low; mean error: + = too high)")
-display(target_all_gages.drop(columns="run").set_index("group").round(3))
-print("Per gage: final base, prior base and ensemble spread")
+display(target_all_gages.set_index(["group", "run"]).round(3))
+print("Per gage: base value and ensemble spread, calibrated and prior")
 display(
-    target_by_gage.drop(columns="run").set_index(["group", "gage"])
-    [["stat", "prior_value", "base_value", "median_value", "p05", "p95", "n_points"]]
+    target_by_gage.pivot_table(index=["group", "gage"], columns="run",
+                               values=["base_value", "median_value", "p05", "p95"])
     .round(3)
 )
 con.print(f"[green]Wrote[/green] {', '.join(p.name for p in target_paths.values())} to {out_dir}")
@@ -690,11 +841,75 @@ con.print(f"[green]Wrote[/green] {', '.join(p.name for p in target_paths.values(
 target_fig.show()
 
 # %% [markdown]
+# ### Calibration gages only
+
+# %%
+target_fig_cal.show()
+
+# %% [markdown]
+# ## 5-day and daily streamflow: calibrated vs prior ensemble
+#
+# One figure per family present (`calib_eval_5day_summary.html`,
+# `calib_eval_daily_summary.html`). Two stacked panels for the gages in
+# `fiveday_eval_gages` (parameters cell),
+# first gage at the top. In each gage row the **colored box** is the calibrated
+# (final-iteration) ensemble and the **gray box right below it** is the prior
+# (iteration-0) ensemble: one value per member. The base realizations are not
+# shown, and there is no mean row.
+#
+# - **Top, PBIAS** on the 5-day points, $100 \times \sum (O - S) / \sum O$,
+#   positive = model too low.
+# - **Bottom, KGE** on the continuous monthly series built from the 5-day points:
+#   the same KGE as the "all flows" change-in-KGE score above (points averaged to
+#   month-years, month-years with fewer than `dkge_min_points_per_month` points
+#   dropped, at least `dkge_min_months` month-years). For daily, a month-year is
+#   dropped when fewer than half its days have a value (`dkge_daily_min_fraction`).
+# - Each member is scored on the dates where the observation, the member and the
+#   prior base all have a value, the same rule as the change-in-KGE score.
+#
+# The prior ensembles for the 5-day and daily targets are in the evaluation
+# archive, so this needs no extra reading.
+
+# %%
+event_figs = {}
+for fam in ce.EVENT_FAMILIES:
+    flab = ce.EVENT_LABELS[fam]
+    _scored = set(dkge_table.loc[dkge_table["group"] == fam, "gage"].astype(str))
+    if not _scored:
+        con.print(f"[yellow]No {flab} streamflow targets in this run; {flab} summary skipped.[/yellow]")
+        continue
+    _fd_gages = [str(g) for g in (fiveday_eval_gages or cal_gages)]
+    _missing = [g for g in _fd_gages if g not in _scored]
+    if _missing:
+        con.print(f"[bold yellow]No {flab} streamflow targets at {', '.join(_missing)}; "
+                  f"left out.[/bold yellow]")
+    _fd_gages = [g for g in _fd_gages if g in _scored]
+    _scores = ctc.fiveday_member_scores(
+        td, params, _fd_gages,
+        min_points_per_month=dkge_min_points_per_month, min_months=dkge_min_months,
+        family=fam, daily_min_fraction=dkge_daily_min_fraction,
+    )
+    _html, _csv = ctc.EVAL_EVENT_FILES[fam]
+    event_figs[fam] = ctc.build_fiveday_summary_figure(
+        _scores, _fd_gages, run_label=run_dir.name, family=fam)
+    event_figs[fam].write_html(str(out_dir / _html), include_plotlyjs="cdn")
+    _scores.to_csv(out_dir / _csv, index=False)
+    print(f"{flab} streamflow: median over members, per gage and ensemble")
+    display(
+        _scores.groupby(["gage", "ensemble"])[["pbias", "kge"]].median()
+        .reindex(_fd_gages, level="gage").round(3)
+    )
+    con.print(f"[green]Wrote[/green] {_html}, {_csv} to {out_dir}")
+for _fig in event_figs.values():
+    _fig.show()
+
+# %% [markdown]
 # ## Verification
 #
 # Every planned gage should have produced plots, and every file should be
-# non-empty. Gages with a streamflow target get the combined 5-day plot and the
-# monthly streamflow plots on top of the HRU-target plots.
+# non-empty. Gages with a streamflow target get the combined 5-day and daily
+# plots (for the families the run has) and the monthly streamflow plots on top
+# of the HRU-target plots.
 
 # %%
 rows = []
@@ -712,8 +927,9 @@ check = pd.DataFrame(rows).set_index("gage")
 display(check)
 
 # Plots from an earlier version of this workflow (for example the old separate
-# low/high 5-day plots) are left alone but reported, so they are not mistaken
-# for output of this run.
+# low/high 5-day plots, or the 5-day plots of a run that now has daily targets
+# only) are left alone but reported, so they are not mistaken for output of this
+# run.
 produced = {p for ps in written.values() for p in ps}
 stale = sorted(
     p
@@ -745,8 +961,13 @@ con.print(
 
 # %%
 pg = str(preview_gage) if preview_gage else (cal_gages[0] if cal_gages else plot_gages[0])
-figs = ce.build_gage_figures(td, pg, params, nhm_id)
+figs = ce.build_gage_figures(td, pg, params, nhm_id,
+                             min_points_per_month=dkge_min_points_per_month,
+                             min_months=dkge_min_months,
+                             daily_min_fraction=dkge_daily_min_fraction,
+                             daily_flag_missing_days=dkge_daily_flag_missing_days,
+                             min_points_bucket=dkge_min_points_bucket)
 con.print(f"Preview gage {pg}: {', '.join(figs)}")
-for key in ("streamflow_5day", "streamflow_mon"):
+for key in ("streamflow_5day", "streamflow_daily", "streamflow_mon"):
     if key in figs:
         figs[key].show()
