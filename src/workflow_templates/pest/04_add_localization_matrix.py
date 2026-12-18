@@ -262,7 +262,10 @@ new_par_groups = dict(
 # can change when trimming to the groups present in the PST merges combos.
 def describe_combo(obs_groups):
     """Return a short label for a set of observation group names."""
-    daily = {g for g in obs_groups if g.startswith("streamflow_5day")}
+    # Event-class streamflow: the 5-day and daily groups share localization rows.
+    daily = {
+        g for g in obs_groups if g.startswith(("streamflow_5day", "streamflow_daily"))
+    }
     low = {g for g in daily if g.endswith(("_low", "_ex_low"))}
     high = daily - low
     monthly = {g for g in obs_groups if g in ("streamflow_mon", "streamflow_mean_mon")}
@@ -273,11 +276,11 @@ def describe_combo(obs_groups):
 
     parts = []
     if low and high:
-        parts.append("Daily" if land else "Daily, all")
+        parts.append("Event flow" if land else "Event flow, all")
     elif low:
-        parts.append("Daily, low")
+        parts.append("Event flow, low")
     elif high:
-        parts.append("Daily, high")
+        parts.append("Event flow, high")
     if monthly:
         parts.append("Monthly;\nMean Monthly")
     if land:

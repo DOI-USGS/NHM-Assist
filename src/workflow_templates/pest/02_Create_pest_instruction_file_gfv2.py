@@ -115,11 +115,12 @@ config = load_subdomain_config(config_root)
 #   via `ohm_cal == "yes"`) into `ancillary/`, so the remote `forward_run` can
 #   subset and order its `seg_outflow` to the exact same gages notebook 01 used
 #   for the streamflow observations.
-# - **`streamflow_5day` EFC suffix is stripped in the consistency check.** The
-#   observation names include an `_<efc>_<high_low>` suffix classified from the
-#   observed hydrograph; the model output omits it. `check_ins_and_outs` reduces
-#   `streamflow_5day_<efc>_<hl>:...` to `streamflow_5day:...` before comparing so
-#   the two reconcile.
+# - **`streamflow_5day` and `streamflow_daily` EFC suffixes are stripped in the
+#   consistency check.** The observation names include an `_<efc>_<high_low>`
+#   suffix classified from the observed hydrograph; the model output omits it.
+#   `check_ins_and_outs` reduces `streamflow_5day_<efc>_<hl>:...` to
+#   `streamflow_5day:...` (and `streamflow_daily_<efc>_<hl>:...` to
+#   `streamflow_daily:...`) before comparing so the two reconcile.
 
 # %% [markdown]
 # ## Workspace Setup
@@ -261,14 +262,16 @@ cwd = os.getcwd()
 # or out of order.
 #
 # **Streamflow handling.** Before comparing, the check reduces
-# `streamflow_5day_<efc>_<high_low>:...` roots to `streamflow_5day:...` so the
+# `streamflow_5day_<efc>_<high_low>:...` roots to `streamflow_5day:...` (and
+# `streamflow_daily_<efc>_<high_low>:...` to `streamflow_daily:...`) so the
 # observation names (which carry the observed-hydrograph EFC/high_low suffix)
 # reconcile with the model output (which omits it).
 #
 # **Common count mismatches to watch for** (each observation family should have
 # the same count on both sides): a duplicated write block in notebook 01, or a
-# `streamflow_5day_bins.csv` that was not derived from the same calibration-year
-# 5-day object that produced the `streamflow_5day` observations.
+# `ancillary/<family>_obs_index.csv` left over from an earlier run of notebook 01
+# (each streamflow family's index must come from the same run that wrote its
+# observations to `allobs.dat`).
 
 # %% jupyter={"source_hidden": true}
 # check_ins_and_outs function
@@ -295,14 +298,17 @@ def check_ins_and_outs(pestpp_model_dir: str | pathlib.Path) -> None:
     # --- build obsval_root, including streamflow handling
     ins["obsval_root"] = ins["~obsval~"].str.extract(r"!(.*)!")
 
-    mask = ins["obsval_root"].str.contains("streamflow_5day_", na=False)
-    # The observation names carry an EFC/high_low suffix, e.g.
-    # "streamflow_5day_4_2:2011_1_5:08063048". The model output (modelobs.dat)
-    # writes the same 5-day values without the EFC suffix, so strip it here so
-    # the root reduces to "streamflow_5day:2011_1_5:08063048" for the comparison.
-    ins.loc[mask, "obsval_root"] = (
-        "streamflow_5day:" + ins.loc[mask, "obsval_root"].str.split(":", n=1).str[1]
-    )
+    # The 5-day and daily observation names carry an EFC/high_low suffix, e.g.
+    # "streamflow_5day_4_2:2011_1_5:08063048" or
+    # "streamflow_daily_4_2:2011_1_5:08063048". The model output (modelobs.dat)
+    # writes the same values without the EFC suffix, so strip it here so the root
+    # reduces to "streamflow_5day:2011_1_5:08063048" (or "streamflow_daily:...")
+    # for the comparison.
+    for family in ("streamflow_5day", "streamflow_daily"):
+        mask = ins["obsval_root"].str.contains(f"{family}_", na=False)
+        ins.loc[mask, "obsval_root"] = (
+            f"{family}:" + ins.loc[mask, "obsval_root"].str.split(":", n=1).str[1]
+        )
 
     # --- duplicate checks on the key columns
     dup_ins_mask = ins["obsval_root"].duplicated(keep=False)

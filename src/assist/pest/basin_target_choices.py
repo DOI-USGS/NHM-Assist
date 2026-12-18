@@ -22,8 +22,30 @@ A domain with no entry, or no file, uses the targets as delivered.
           ...
         date: "2026-11-23"
 
-Only ``runoff.drop_members`` changes anything today. ``reason``, ``evidence``
+``runoff.drop_members`` changes the runoff target. ``reason``, ``evidence``
 and ``date`` are printed and written into the target file's attributes.
+
+``streamflow`` chooses which streamflow observation families notebook 01 builds
+(and the forward run writes): ``daily``, ``5day`` and ``monthly`` (the
+``streamflow_mon`` time series), each true or false. A family not listed is
+used. The mean-monthly streamflow observations are always kept.
+
+It also sets the scale the daily targets are compared on:
+``daily_transform`` is ``log10`` (the default) or ``none``, and
+``daily_log_offset`` (default 5, cfs) is the ``c`` in ``log10(Q + c)``. With
+``log10`` notebook 01 and the forward run write ``log10(Q + c)`` instead of
+``Q`` for every daily target, notebook 03 gives the daily groups a flat
+standard deviation and weight in log units, notebook 06 adds the noise in log
+space, and the evaluation converts back to cfs.
+
+.. code-block:: yaml
+
+    SandyRiver:
+      streamflow:
+        daily: true
+        5day: true
+        monthly: false
+        reason: Monthly values repeat what the daily and 5-day targets say.
 
 The runoff ensemble is rebuilt with the same definitions the delivered file
 uses (checked against ``runoff_targets.nc``, ``range_method =
@@ -125,6 +147,155 @@ def runoff_choice(path, domain, available=RUNOFF_MEMBERS) -> RunoffChoice:
                         reason=clean(entry.get("reason")), evidence=clean(entry.get("evidence")),
                         date=clean(entry.get("date")),
                         source=str(path) if (path is not None and drop) else None)
+
+
+STREAMFLOW_FAMILIES = ("daily", "5day", "monthly")
+STREAMFLOW_CONFIG_FILENAME = "streamflow_obs_config.csv"
+# Observation-name prefix of each family (streamflow_mon does not match
+# streamflow_mean_mon).
+STREAMFLOW_FAMILY_PREFIX = {"daily": "streamflow_daily", "5day": "streamflow_5day",
+                            "monthly": "streamflow_mon"}
+DAILY_TRANSFORM_DEFAULT = "log10"
+DAILY_LOG_OFFSET_DEFAULT = 5.0
+TRANSFORMS = ("log10", "none")
+
+
+@dataclass
+class StreamflowChoice:
+    """Which streamflow observation families to use for one domain, and why.
+
+    ``use`` maps each family in ``STREAMFLOW_FAMILIES`` to True or False.
+    ``monthly`` covers the ``streamflow_mon`` time series only. The mean-monthly
+    streamflow observations (``streamflow_mean_mon``) are always kept.
+    """
+
+    domain: str | None
+    use: dict
+    reason: str = ""
+    date: str = ""
+    source: str | None = None  # the YAML file the choice came from
+    # {family: offset} for the families compared on log10(Q + offset); today
+    # only "daily" can be transformed.
+    log_offsets: dict = field(default_factory=dict)
+
+    @property
+    def changed(self) -> bool:
+        return not all(self.use.values())
+
+    def log_offset(self, family: str):
+        """The ``c`` of ``log10(Q + c)`` for ``family``, or ``None`` when the
+        family is compared in cfs."""
+        return self.log_offsets.get(family)
+
+    def describe(self) -> str:
+        on = [f for f in STREAMFLOW_FAMILIES if self.use[f]]
+        off = [f for f in STREAMFLOW_FAMILIES if not self.use[f]]
+        txt = f"streamflow ({self.domain}): using {', '.join(on) or 'none'}"
+        if off:
+            txt += f"; left out: {', '.join(off)}"
+        for fam, c in self.log_offsets.items():
+            if self.use.get(fam):
+                txt += f"; {fam} compared on log10(Q + {c:g})"
+        if self.reason:
+            txt += f". Reason: {self.reason}"
+        return txt
+
+
+def streamflow_choice(path, domain) -> StreamflowChoice:
+    """The streamflow observation families to use for ``domain``.
+
+    Read from ``<domain>: streamflow:`` in the basin choices file, one true/false
+    per family (``daily``, ``5day``, ``monthly``). A family that is not listed is
+    used, so a domain with no entry, or no file, uses all of them. A key that is
+    not a family, or a value that is not true/false, is an error, so a typo can
+    never silently leave a family in or out.
+    """
+    data = read_basin_choices(path)
+    entry = {}
+    if domain is not None:
+        entry = (data.get(str(domain)) or {}).get("streamflow") or {}
+    if not isinstance(entry, dict):
+        raise ValueError(f"{path}: {domain}.streamflow must be a mapping of family to true/false.")
+    known = set(STREAMFLOW_FAMILIES) | {"reason", "date", "daily_transform", "daily_log_offset"}
+    unknown = sorted(str(k) for k in entry if str(k) not in known)
+    if unknown:
+        raise ValueError(
+            f"{path}: {domain}.streamflow has unknown key(s) {unknown} "
+            f"(families: {list(STREAMFLOW_FAMILIES)}; also reason, date, "
+            f"daily_transform, daily_log_offset)."
+        )
+    use = {}
+    for fam in STREAMFLOW_FAMILIES:
+        val = entry.get(fam, True)
+        if not isinstance(val, bool):
+            raise ValueError(
+                f"{path}: {domain}.streamflow.{fam} must be true or false, got {val!r}."
+            )
+        use[fam] = val
+    transform = str(entry.get("daily_transform", DAILY_TRANSFORM_DEFAULT)).strip().lower()
+    if transform not in TRANSFORMS:
+        raise ValueError(
+            f"{path}: {domain}.streamflow.daily_transform must be one of {list(TRANSFORMS)}, "
+            f"got {entry.get('daily_transform')!r}."
+        )
+    offset = entry.get("daily_log_offset", DAILY_LOG_OFFSET_DEFAULT)
+    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or offset <= 0:
+        raise ValueError(
+            f"{path}: {domain}.streamflow.daily_log_offset must be a positive number "
+            f"(cfs), got {offset!r}."
+        )
+    log_offsets = {"daily": float(offset)} if transform == "log10" else {}
+    clean = lambda v: " ".join(str(v).split()) if v else ""  # noqa: E731
+    return StreamflowChoice(
+        domain=None if domain is None else str(domain),
+        use=use,
+        reason=clean(entry.get("reason")),
+        date=clean(entry.get("date")),
+        source=str(path) if (path is not None and not all(use.values())) else None,
+        log_offsets=log_offsets,
+    )
+
+
+def write_streamflow_obs_config(choice: StreamflowChoice, ancillary_dir) -> pl.Path:
+    """Ship ``choice`` to ``<ancillary_dir>/streamflow_obs_config.csv`` for the
+    forward run, notebooks 03 and 06 and the evaluation. Columns: ``family``,
+    ``use`` (true/false), ``transform`` (log10/none) and ``offset`` (the ``c``
+    of ``log10(Q + c)``, 0 when none)."""
+    import pandas as pd
+
+    out = pl.Path(ancillary_dir) / STREAMFLOW_CONFIG_FILENAME
+    pd.DataFrame({
+        "family": list(STREAMFLOW_FAMILIES),
+        "use": ["true" if choice.use[f] else "false" for f in STREAMFLOW_FAMILIES],
+        "transform": ["log10" if choice.log_offset(f) is not None else "none"
+                      for f in STREAMFLOW_FAMILIES],
+        "offset": [choice.log_offset(f) or 0.0 for f in STREAMFLOW_FAMILIES],
+    }).to_csv(out, index=False)
+    return out
+
+
+def streamflow_log_offsets(ancillary_dir) -> dict:
+    """``{observation-name prefix: offset}`` for the streamflow families written
+    as ``log10(Q + offset)``, read from ``streamflow_obs_config.csv`` in
+    ``ancillary_dir``. ``{}`` when the file is missing or predates the
+    ``transform`` column (every family in cfs)."""
+    import pandas as pd
+
+    p = pl.Path(ancillary_dir) / STREAMFLOW_CONFIG_FILENAME
+    if not p.is_file():
+        return {}
+    cfg = pd.read_csv(p, dtype=str)
+    if "transform" not in cfg.columns:
+        return {}
+    out = {}
+    for fam, tr, off in zip(cfg["family"].str.strip(),
+                            cfg["transform"].fillna("none").str.strip().str.lower(),
+                            cfg.get("offset", pd.Series(["0"] * len(cfg))).fillna("0")):
+        if tr == "log10":
+            out[STREAMFLOW_FAMILY_PREFIX[fam]] = float(off)
+        elif tr != "none":
+            raise ValueError(f"{p}: unknown transform {tr!r} for {fam!r}")
+    return out
 
 
 def available_runoff_members(ds: xr.Dataset) -> list:

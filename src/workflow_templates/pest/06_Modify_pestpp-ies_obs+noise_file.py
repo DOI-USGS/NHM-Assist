@@ -242,18 +242,26 @@ print(f"\nObservation groups NOT being modified (protected): {protected_groups}"
 # 1. Read the per-group standard deviations from
 #    `ancillary/Observation_standard_deviation.csv` (the `noise_percent`
 #    column is the fractional SD for that group).
-# 2. For each **subgroup**, draw one sample vector of length `num_reals` from a
-#    normal distribution with mean 0 and that group's SD, truncated to
-#    +/- 2 SD. One draw per subgroup, shared by every observation in it and
-#    applied positionally across the `num_reals` modifiable realizations.
+# 2. For each **subgroup**, draw one standard-normal sample vector of length
+#    `num_reals`, truncated to +/- 2, and scale it by each observation's group SD.
+#    One draw per subgroup, shared by every observation in it and applied
+#    positionally across the `num_reals` modifiable realizations. All the
+#    streamflow groups at a gage (5-day, daily and monthly, every EFC category)
+#    form one subgroup, so they share a draw: in a given realization they are all
+#    shifted the same way. They are built from the same gage record, so their
+#    errors move together. Each group still scales the draw by its own SD.
 # 3. Set `value = base_value + (base_value * sample_value)`, where `base_value`
 #    is the unperturbed observation value (the `base` realization / control-file
 #    `obsval`).
 #
 # **Subgrouping:** within each observation group, observations are aggregated
 # into subgroups by the trailing id in the observation name (`...:<id>`):
-# - groups whose name contains "streamflow" -> subgroup by **gage_id**,
-# - all other groups -> subgroup by **HRU id**.
+# - streamflow groups (`streamflow_5day_*`, `streamflow_daily_*`, `streamflow_mon`)
+#   -> subgroup by **gage_id**, one draw shared across all of them at that gage,
+# - all other groups -> subgroup by **(group, HRU id)**.
+#
+# The mean-monthly streamflow observations are protected by Rule 1, so they keep
+# the noise from the original ensemble and are not part of the shared draw.
 #
 # The protected columns (Rule 1: `mean_mon` and `streamflow_nodata`) and the
 # `base` row (Rule 2) are never written.
@@ -278,16 +286,26 @@ assert not missing_sd, f"groups missing from SD table: {missing_sd}"
 
 # %% [markdown]
 # #### Derive the subgroup key for every modifiable observation
-# The subgroup key is `(obgnme, trailing-id)`. The trailing id is the last
-# colon-delimited field of the observation name: a gage_id for streamflow
-# groups, an HRU id otherwise. We only need keys for the modifiable columns.
+# The trailing id is the last colon-delimited field of the observation name: a
+# gage_id for streamflow groups, an HRU id otherwise. The subgroup key is
+# `("streamflow", gage_id)` for every streamflow group (5-day, daily and monthly),
+# so all of a gage's streamflow observations share one draw, and
+# `(obgnme, trailing id)` for all other groups. We only need keys for the
+# modifiable columns.
 
 # %%
 obs_meta = pd.DataFrame(index=modifiable_cols)
 obs_meta["obgnme"] = pst.observation_data["obgnme"].reindex(modifiable_cols)
 # Trailing id: text after the final ":".
 obs_meta["sub_id"] = modifiable_cols.str.rsplit(":", n=1).str[-1]
-obs_meta["subgroup"] = list(zip(obs_meta["obgnme"], obs_meta["sub_id"]))
+# Streamflow (5-day, daily, monthly): one subgroup per gage across ALL of them
+# (shared draw). Mean-monthly and streamflow_nodata are protected (Rule 1) and are
+# not in modifiable_cols. Everything else (HRU groups): one subgroup per
+# (group, trailing id).
+obs_meta["subgroup"] = [
+    ("streamflow", sid) if g.startswith("streamflow_") else (g, sid)
+    for g, sid in zip(obs_meta["obgnme"], obs_meta["sub_id"])
+]
 obs_meta["sd"] = obs_meta["obgnme"].map(group_sd)
 
 print(f"modifiable observations: {len(obs_meta)}")
@@ -295,12 +313,16 @@ print(f"distinct subgroups:      {obs_meta['subgroup'].nunique()}")
 
 # %% [markdown]
 # #### Draw one truncated-normal sample per subgroup and apply it
-# Each subgroup draws a single vector of length `num_reals` from `N(0, sd)`
-# truncated to +/- 2 SD (`scipy.stats.truncnorm`, where the truncation bounds
-# a, b are in standard-normal units, so +/-2). That vector is the fractional
-# perturbation applied to every observation in the subgroup, positionally
+# Each subgroup draws a single standard-normal vector `z` of length `num_reals`,
+# truncated to +/- 2 (`scipy.stats.truncnorm`, where the truncation bounds a, b
+# are in standard-normal units). The fractional perturbation of an observation is
+# `z * sd`, with `sd` its own group's standard deviation, applied positionally
 # across the `num_reals` modifiable realizations. The new value is
-# `base_value + base_value * sample`.
+# `base_value + base_value * z * sd`.
+#
+# The streamflow subgroup is a whole gage, so the same `z` is used for every 5-day,
+# daily and monthly streamflow group at that gage. Groups keep their own SDs, so
+# groups with equal SDs get identical perturbations in a realization.
 #
 # `base_value` is taken from the `base` row (== control-file `obsval`), so the
 # perturbation is always relative to the unperturbed truth regardless of the
@@ -327,21 +349,39 @@ pert = pd.DataFrame(
 )
 
 for subgroup, members in obs_meta.groupby("subgroup", sort=False):
-    sd = float(members["sd"].iloc[0])
-    # One draw per realization for this subgroup, truncated to +/- 2 SD.
-    sample = truncnorm.rvs(
+    # One standard-normal draw per realization for this subgroup, truncated to +/- 2.
+    z = truncnorm.rvs(
         a=-2.0,
         b=2.0,
         loc=0.0,
-        scale=sd,
+        scale=1.0,
         size=n_mod_reals,
         random_state=rng,
     )
-    # Broadcast the per-realization sample across every member observation.
-    pert.loc[:, members.index] = sample[:, None]
+    # Scale by each member's own group SD (a gage's streamflow groups share the draw).
+    pert.loc[:, members.index] = (
+        z[:, None] * members["sd"].to_numpy(dtype=float)[None, :]
+    )
 
 # value = base + base * sample, applied only to modifiable rows/cols.
-new_block = base_values.values[None, :] * (1.0 + pert.values)
+# Streamflow families written as log10(Q + c) (notebook 01) are in log units,
+# so their noise is ADDED in log space: value = base + sample, where the sample
+# is the shared draw z times the group SD in log10 units (0.06 = a factor of
+# 1.15 on Q + c). The draw z is the same one the gage's other streamflow
+# observations get, so the shared draw still moves them together.
+from assist.pest import basin_target_choices as btc
+
+_log_prefixes = tuple(btc.streamflow_log_offsets(pestpp_model_dir / "ancillary"))
+_is_log = (
+    obs_meta["obgnme"].str.startswith(_log_prefixes).to_numpy()
+    if _log_prefixes else np.zeros(len(obs_meta), dtype=bool)
+)
+new_block = np.where(
+    _is_log[None, :],
+    base_values.values[None, :] + pert.values,
+    base_values.values[None, :] * (1.0 + pert.values),
+)
+print(f"log-space (additive) noise for {int(_is_log.sum())} observations in {_log_prefixes or 'no'} groups")
 obs_noise_modified.loc[modifiable_rows, modifiable_cols] = new_block
 
 print("applied subgroup noise to modifiable rows/cols")

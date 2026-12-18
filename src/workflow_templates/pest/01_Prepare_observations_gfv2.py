@@ -201,14 +201,16 @@ def _streamflow_cal_val_years(start, end, water_years):
 # - **Normalization is per-HRU.** Recharge and soil-moisture targets are
 #   normalized 0–1 per HRU (soil-moisture mean-monthly is per calendar month);
 #   the forward run mirrors this exactly rather than a global min/max.
-# - **`-9999` is the PEST++ no-data sentinel** used for missing values (SWE,
-#   streamflow); these observations are zero-weighted downstream.
+# - **`-9999` is the PEST++ no-data sentinel** used for missing values. For SWE
+#   these observations are zero-weighted downstream. **Streamflow no-data values
+#   are not written at all**, to keep the PEST++ IES observation set and its
+#   ensemble files smaller (see "Write the streamflow observations" below).
 # - **Files shipped to `ancillary/` for the remote forward run:**
 #   `npoigages_cal_list_<subdomain>.xlsx` (copied in notebook 02) selects the
-#   calibration gages, and `streamflow_5day_bins.csv` (written below) records the
-#   surviving 5-day streamflow bins so the forward run emits values for exactly
-#   those bins.
-# - **EFC/high_low suffix.** `streamflow_5day` observation names carry an
+#   calibration gages, and one `<family>_obs_index.csv` per streamflow family
+#   (written below) records the gage/time pairs that were written, in order, so
+#   the forward run emits values for exactly those.
+# - **EFC/high_low suffix.** `streamflow_5day` and `streamflow_daily` observation names carry an
 #   `_<efc>_<high_low>` suffix classified from the *observed* hydrograph. The
 #   forward run omits it (the model has no EFC classification); notebook 02's
 #   consistency check strips the suffix so the two still align.
@@ -337,6 +339,63 @@ for path in all_nc_files:
 
     ds.close()
 
+# %% [markdown]
+# ## Streamflow Observation Families
+# Choose which streamflow observations this notebook builds: `daily`, `5day` and
+# `monthly` (the `streamflow_mon` time series). Each is true or false in
+# `project_config/basin_target_choices.yaml`, under the domain name:
+#
+# ```yaml
+# SandyRiver:
+#   streamflow:
+#     daily: true
+#     5day: true
+#     monthly: false
+#     reason: why this basin leaves one out
+# ```
+#
+# A family that is not listed is used, so a domain with no entry uses all three.
+#
+# **Daily targets are compared on a log scale.** By default (`daily_transform:
+# log10`, `daily_log_offset: 5`) every daily target is written as
+# `log10(Q + 5)` instead of `Q` (cfs), and the forward run writes the simulated
+# values the same way. With relative weights, a handful of days where the model
+# makes a storm peak on an observed low-flow day carried half of the
+# `streamflow_daily_low` phi; on a log scale those days count about 100 times
+# less, while a given percent error still counts the same at every flow. The
+# offset of 5 cfs (the old weighting floor) keeps the lowest flows from
+# dominating. Set `daily_transform: none` to go back to cfs.
+# A family that is switched off is not written to `allobs.dat` here, and the
+# forward run leaves it out of `modelobs.dat`, so it does not reach the
+# instruction file, the control file or the ensemble files. The mean-monthly
+# streamflow observations are always kept.
+#
+# The choice is shipped to `ancillary/streamflow_obs_config.csv` for the remote
+# forward run. After changing it, re-run notebooks 01 to 06 so every file is
+# built from the same set of observations.
+
+# %%
+from assist.pest import basin_target_choices as btc
+
+streamflow_choice = btc.streamflow_choice(
+    btc.basin_choices_path(project_context), config["subdomain"]
+)
+if streamflow_choice.changed:
+    con.print(f"[bold yellow]{streamflow_choice.describe()}[/bold yellow]")
+    con.print(f"  from {streamflow_choice.source}")
+else:
+    con.print(streamflow_choice.describe())
+USE_STREAMFLOW_DAILY = streamflow_choice.use["daily"]
+USE_STREAMFLOW_5DAY = streamflow_choice.use["5day"]
+USE_STREAMFLOW_MONTHLY = streamflow_choice.use["monthly"]
+
+DAILY_LOG_OFFSET = streamflow_choice.log_offset("daily")  # None = daily in cfs
+
+# Ship the choice (families used, and which are log-transformed) to the remote
+# forward run and to notebooks 03 and 06 (same ancillary pattern as
+# cal_year_config.csv). Missing file -> all families used, all in cfs.
+btc.write_streamflow_obs_config(streamflow_choice, ancillary_dir)
+
 # %%
 # Make a file to hold the consolidated results used for the pest++ .ins file
 ofp = open(
@@ -365,37 +424,11 @@ ofstd = open(pestpp_model_dir / "allobs_std.dat", "w")  # the
 # written: the mean-monthly climatology first, then the monthly time series.
 # The order matters: the forward run writes them to modelobs.dat in the same order.
 # %% [markdown]
-# ### AET — Mean Monthly (climatological average by month)
-
-# %%
-cdat = xr.open_dataset(obsdir / "AET_mean_monthly.nc")
-# set up the indices in sequence
-inds = [
-    f"actet_mean_mon:{i}:{j}"
-    for i in cdat.indexes["month"]
-    for j in cdat.indexes["hru_id"]
-]
-
-actet_mean_mon = cdat.ensemble_mean  # (cdat.upper_bound + cdat.lower_bound) / 2
-actet_mean_mon_std = cdat.ensemble_std
-
-varvals = np.ravel(actet_mean_mon, order="C")  # flattens the 2D array to a 1D array
-stdvals = np.ravel(actet_mean_mon_std, order="C")
-
-with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
-    ofp.write("obsname    obsval\n")  # writing a header for the file
-    [ofp.write(f"{i}          {j}\n") for i, j in zip(inds, varvals, strict=True)]
-
-with open(pestpp_model_dir / "allobs_std.dat", encoding="utf-8", mode="a") as ofstd:
-    ofstd.write("obsname    obsstd\n")  # writing a header for the file
-    [ofstd.write(f"{i}          {j}\n") for i, j in zip(inds, stdvals, strict=True)]
-
-
-# %% [markdown]
 # ### AET — Monthly (calibration-year time series)
 # `AET_monthly.nc` already holds only the calibration (odd) years (notebook 00), so
-# every time step in the file becomes a target. Written after `actet_mean_mon`;
-# the forward run must emit the two blocks in the same order.
+# every time step in the file becomes a target. This is the first block written
+# to allobs.dat, so it also writes the header; the forward run opens modelobs.dat
+# with the same block.
 # %%
 cdat = xr.open_dataset(obsdir / "AET_monthly.nc")
 # set up the indices in sequence (time outer, HRU inner; matches the forward run)
@@ -409,8 +442,10 @@ actet_mon_std = cdat.ensemble_std
 varvals = np.ravel(actet_mon, order="C")  # flattens the 2D array to a 1D array
 stdvals = np.ravel(actet_mon_std, order="C")
 with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
+    ofp.write("obsname    obsval\n")  # writing a header for the file
     [ofp.write(f"{i}          {j}\n") for i, j in zip(inds, varvals, strict=True)]
 with open(pestpp_model_dir / "allobs_std.dat", encoding="utf-8", mode="a") as ofstd:
+    ofstd.write("obsname    obsstd\n")  # writing a header for the file
     [ofstd.write(f"{i}          {j}\n") for i, j in zip(inds, stdvals, strict=True)]
 # %%
 # aet_mean_obs.sel(month= 1)
@@ -460,42 +495,23 @@ with open(pestpp_model_dir / "allobs_std.dat", encoding="utf-8", mode="a") as of
 # ### Soil Moisture — Monthly
 
 # %%
-# cdat = xr.open_dataset(obsdir / "Soil_Moisture_monthly.nc")
-# # set up the indices in sequence
-# inds = [
-#     f"soil_moist_mon:{i.year}_{i.month}:{j}"
-#     for i in cdat.indexes["time"]
-#     for j in cdat.indexes["nhm_id"]
-# ]
-
-# soil_moist_mon = cdat.ensemble_mean  # (cdat.upper_bound + cdat.lower_bound) / 2
-# varvals = np.ravel(soil_moist_mon, order="C")  # flattens the 2D array to a 1D array
-# with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
-#     [ofp.write(f"{i}          {j}\n") for i, j in zip(inds, varvals, strict=True)]
-
-# %% [markdown]
-# ### Soil Moisture — Mean Monthly
-
-# %%
-cdat = xr.open_dataset(obsdir / "Soil_Moisture_mean_monthly.nc")
-# set up the indices in sequence
+# Soil_Moisture_monthly.nc holds only the calibration (odd) years (notebook 00), so
+# every time step in the file becomes a target. Written before soil_moist_ann;
+# the forward run must emit the two blocks in the same order.
+cdat = xr.open_dataset(obsdir / "Soil_Moisture_monthly.nc")
+# set up the indices in sequence (time outer, HRU inner; matches the forward run)
 inds = [
-    f"soil_moist_mean_mon:{i}:{j}"
-    for i in cdat.indexes["month"]
+    f"soil_moist_mon:{i.year}_{i.month}:{j}"
+    for i in cdat.indexes["time"]
     for j in cdat.indexes["hru_id"]
 ]
 
-soil_moist_mean_mon = cdat.ensemble_mean  # (cdat.upper_bound + cdat.lower_bound) / 2
-soil_moist_mean_mon_std = cdat.ensemble_std
-
-varvals = np.ravel(
-    soil_moist_mean_mon, order="C"
-)  # flattens the 2D array to a 1D array
-stdvals = np.ravel(soil_moist_mean_mon_std, order="C")
-
+soil_moist_mon = cdat.ensemble_mean  # (cdat.upper_bound + cdat.lower_bound) / 2
+soil_moist_mon_std = cdat.ensemble_std
+varvals = np.ravel(soil_moist_mon, order="C")  # flattens the 2D array to a 1D array
+stdvals = np.ravel(soil_moist_mon_std, order="C")
 with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
     [ofp.write(f"{i}          {j}\n") for i, j in zip(inds, varvals, strict=True)]
-
 with open(pestpp_model_dir / "allobs_std.dat", encoding="utf-8", mode="a") as ofstd:
     [ofstd.write(f"{i}          {j}\n") for i, j in zip(inds, stdvals, strict=True)]
 
@@ -1375,12 +1391,11 @@ cdat = cdat[["discharge", "efc", "high_low"]]
 # - **NaN handling:** Any 5-day bin containing a NaN in discharge is dropped
 #   from all three variables (discharge, efc, high_low) so they stay aligned.
 #
-# **Shipping the surviving bins to the forward run.** Because bins are dropped
+# **Shipping the kept bins to the forward run.** Because bins are dropped
 # based on *observed* data availability, the forward run (which has no observed
-# data) cannot reproduce which bins survive. The surviving calibration-year bin
-# times are therefore written to `ancillary/streamflow_5day_bins.csv` (below,
-# derived from `cdat_5day_cal` so it exactly matches the `streamflow_5day` obs
-# written here), and the forward run selects those same bins from its own 5-day
+# data) cannot reproduce which bins survive. The gage/bin pairs written to
+# `allobs.dat` are therefore shipped as `ancillary/streamflow_5day_obs_index.csv`
+# (below), and the forward run selects those same pairs from its own 5-day
 # resampled `seg_outflow`.
 #
 # **Calibration-only, and why the filtering happens *before* binning.**
@@ -1480,6 +1495,151 @@ obs_poi_list = moo.index.get_level_values(0).unique().tolist()
 obs_poi_list
 
 # %% [markdown]
+# ## Driver/observation conflicts in the daily streamflow
+#
+# Some daily targets cannot be fit by any parameter set, because the model's
+# forcing and the observed flow disagree: the forcing has a storm the gage never
+# saw, or the gage saw an event the forcing does not have. A few such days can
+# carry a large share of the objective function, and calibration then bends the
+# parameters to chase them.
+#
+# **The test needs the prior ensemble of an earlier calibration run.** It reads
+# iteration 0 (`<case>.0.obs.csv`) of an earlier PEST++ IES run of this model,
+# with the same forcing and gages. If **every** prior member, across the whole
+# prior parameter range, disagrees with an observation in the same direction, the
+# disagreement is very unlikely to be a parameter problem. Set
+# `FORCING_PRIOR_RUN` below to that run's folder (for example a run copied back
+# from Hovenweep). Without one, the test is skipped and nothing is excluded; run
+# a first calibration, then come back to this step.
+#
+# Every comparison is on `log10(Q + 5)`: 0.3 is a factor of 2 on `Q + 5`, 0.7 a
+# factor of 5. Each flagged day gets one kind:
+#
+# | kind | rule |
+# |---|---|
+# | `false_event` | the observed flow does not rise (< 0.05 above the lowest of the previous 3 days), but even the prior 5th percentile is more than 0.3 above the observation |
+# | `over_simulated` | even the prior 5th percentile is more than 0.7 (5x) above the observation, whether or not the gage rose: an observed event every member simulates far too big |
+# | `missed_event` | the observed flow rises by more than 0.3, but even the prior 95th percentile is more than 0.3 below the observation |
+# | `event_tail` | the days right after a flagged day at the same gage, while every member is still more than 0.3 off in the same direction, with no gap in the record and no new observed rise (a new observed event ends the tail); at most 10 days |
+#
+# The tables report each kind as a count and a percent of all daily targets, of
+# each daily group and of each gage, and the share of the prior base's phi on the
+# flagged days. `also at another gage` counts flags with another gage flagged
+# within +/- 1 day. That is information only: in a basin with few gages an event
+# may be seen at one gage only, so it is not a condition.
+#
+# **What excluding a day does** (`FORCING_EXCLUDE = True`, the default):
+#
+# - The **daily target is kept** in `allobs.dat` and given **weight 0** in
+#   notebook 03, so PEST++ still reports its simulated value and the evaluation
+#   plots show it (tinted as zero weight). It no longer counts in phi.
+# - The day is **left out of the monthly and mean-monthly targets**, observed and
+#   simulated alike (the forward run drops the same gage-days before it takes its
+#   monthly means). A month that has fewer than half its days left after the
+#   exclusion is dropped. The mean-monthly targets are built from the months that
+#   remain.
+#
+# | setting | meaning |
+# |---|---|
+# | `FORCING_PRIOR_RUN` | folder of the earlier run (None = skip the test) |
+# | `FORCING_EXCLUDE` | `True` (default): exclude the flagged days as above. `False`: report only |
+# | `FORCING_EXCLUDE_KINDS` | which kinds to exclude (default: all four) |
+# | `FORCING_KEEP` | observation names to keep even if flagged |
+# | `FORCING_PLOT_GAGE` | gage for the check plot (None = the gage with the most flags) |
+#
+# The flags and the decision are written to `ancillary/forcing_flags.csv`
+# (`excluded` column), which notebook 03, the forward run and the evaluation
+# read. Reading the prior ensemble takes about 10 minutes for 500 members; the
+# statistics are cached in `ancillary/`, so re-running this cell takes seconds
+# while the earlier run is unchanged.
+
+# %%
+FORCING_PRIOR_RUN = None
+# e.g. FORCING_PRIOR_RUN = r"D:\test_hw_calibration_results\SandyRiver_pestcal_20261216_0937"
+FORCING_EXCLUDE = True
+FORCING_EXCLUDE_KINDS = ["false_event", "over_simulated", "missed_event", "event_tail"]
+FORCING_KEEP = []
+FORCING_PLOT_GAGE = None
+
+# %%
+from assist.pest import forcing_flags as ff
+
+forcing_flags = None
+forcing_excluded = pd.DataFrame(columns=["gage", "date"])
+_flags_csv = ancillary_dir / ff.FLAGS_CSV
+_prior_ok = False
+if FORCING_PRIOR_RUN is None:
+    _why = "FORCING_PRIOR_RUN is not set"
+else:
+    try:
+        ff.prior_run_files(FORCING_PRIOR_RUN)
+        _prior_ok = True
+    except FileNotFoundError as _e:
+        _why = f"the prior run could not be used: {_e}"
+if not _prior_ok:
+    con.print(
+        f"[bold yellow]Driver/observation conflict test skipped ({_why}).[/bold yellow]\n"
+        "To run this test, an initial calibration run must exist: the test needs "
+        "that run's full prior ensemble (<case>.0.obs.csv). Run a first calibration, "
+        "set FORCING_PRIOR_RUN to its folder, and re-run this notebook. "
+        "No observations were excluded."
+    )
+else:
+    _stats = ff.prior_ensemble_stats(FORCING_PRIOR_RUN, ancillary_dir, log=con.print)
+    forcing_flags = ff.flag_days(ff.targets_from_daily(cdat_cal_daily), _stats)
+    _tables = ff.summary_tables(forcing_flags)
+    _n_unmatched = int((~forcing_flags["matched"]).sum())
+    con.print(
+        f"Prior ensemble: {int(_stats['n_members'].iloc[0])} members from {FORCING_PRIOR_RUN}. "
+        f"Daily targets: {len(forcing_flags)}"
+        + (f" ({_n_unmatched} not in the prior run, never flagged)" if _n_unmatched else "")
+    )
+    print("\nFlags by kind (percent of all daily targets)")
+    display(_tables["by_kind"])
+    print("Flags by daily group: count (percent of the group's targets)")
+    display(_tables["by_group"])
+    print("Flags by gage")
+    display(_tables["by_gage"])
+    if len(_tables["tails"]):
+        print("Event tails: number of events by tail length")
+        display(_tables["tails"].to_frame())
+    _sel = (forcing_flags["kind"].isin(FORCING_EXCLUDE_KINDS)
+            & ~forcing_flags["obsnme"].isin(FORCING_KEEP))
+    forcing_flags["excluded"] = bool(FORCING_EXCLUDE) & _sel
+    forcing_excluded = forcing_flags.loc[forcing_flags["excluded"], ["gage", "date"]]
+    if FORCING_EXCLUDE:
+        con.print(
+            f"[green]Excluding {len(forcing_excluded)} daily targets[/green] (kinds: "
+            f"{', '.join(FORCING_EXCLUDE_KINDS)}; kept by FORCING_KEEP: "
+            f"{int((_sel ^ forcing_flags['kind'].isin(FORCING_EXCLUDE_KINDS)).sum())}): "
+            "weight 0 in notebook 03, and left out of the monthly and mean-monthly targets."
+        )
+    else:
+        con.print("[yellow]FORCING_EXCLUDE = False: flags reported only; nothing excluded.[/yellow]")
+
+# Always rewrite the flags file, so a skipped test never leaves an earlier run's
+# exclusions in place for notebook 03 and the forward run.
+_cols = ["obsnme", "gage", "date", "group", "obs_cfs", "obs_rise", "sim_p05", "sim_p95",
+         "kind", "tail_of", "n_other_gages", "excluded"]
+(forcing_flags.loc[forcing_flags["kind"] != "", _cols] if forcing_flags is not None
+ else pd.DataFrame(columns=_cols)).to_csv(_flags_csv, index=False)
+con.print(f"Wrote {_flags_csv}")
+
+# Daily series used for the monthly targets: the excluded gage-days removed.
+_excl_mask = ff.excluded_mask(cdat["discharge"], forcing_excluded)
+cdat_for_monthly = cdat.copy()
+cdat_for_monthly["discharge"] = cdat["discharge"].where(~_excl_mask)
+
+# %%
+# Check plot for one gage: observed daily flow, the prior ensemble's 5th-95th
+# percentile range, and the flagged days by kind (hover for details).
+if forcing_flags is not None:
+    _pg = FORCING_PLOT_GAGE or (
+        forcing_flags[forcing_flags["kind"] != ""]["gage"].value_counts().idxmax()
+        if (forcing_flags["kind"] != "").any() else forcing_flags["gage"].iloc[0])
+    ff.gage_figure(forcing_flags, _pg).show()
+
+# %% [markdown]
 # ## Make monthly and mean-monthly streamflow values
 #
 # Two monthly aggregations are built from the daily streamflow (`cdat`):
@@ -1507,15 +1667,33 @@ obs_poi_list
 # When written to `allobs.dat`, the monthly time series and the mean-monthly
 # climatology are emitted for the calibration years (the validation
 # mean-monthly is written under its own `..._val` name for independent checking).
+#
+# **Excluded days.** The monthly values are built from `cdat_for_monthly`, the
+# daily series with the driver/observation conflict days removed (previous
+# section). A month that lost days to the exclusion and has fewer than half its
+# days left is dropped (it has no `streamflow_mon` target and does not count in
+# the mean-monthly values). The calibration months that go into the mean-monthly
+# values are shipped to `ancillary/streamflow_mean_mon_months.csv`, so the forward
+# run averages its simulated monthly values over exactly the same months.
 
 # %%
 # Creates a dataframe time series of monthly values (average daily rate for the month)
-cdat_monthly = cdat.resample(time="ME").mean(skipna=True)
+cdat_monthly = cdat_for_monthly.resample(time="ME").mean(skipna=True)
 cdat_monthly
 
 # %%
 # Creates a dataframe time series of monthly values (average daily rate for the month)
-cdat_monthly = cdat.resample(time="ME").mean(skipna=True)
+cdat_monthly = cdat_for_monthly.resample(time="ME").mean(skipna=True)
+# A month that lost days to the driver/observation exclusion and has fewer than
+# half its days left is dropped.
+if len(forcing_excluded):
+    _n_left = cdat_for_monthly["discharge"].resample(time="ME").count()
+    _n_excl = _excl_mask.resample(time="ME").sum()
+    _drop = (_n_excl > 0) & (_n_left < cdat_monthly["time"].dt.days_in_month / 2)
+    cdat_monthly["discharge"] = cdat_monthly["discharge"].where(~_drop)
+    con.print(f"Monthly targets: {int(_drop.sum())} gage-months dropped (fewer than half "
+              f"their days left after the exclusion); "
+              f"{int(((_n_excl > 0) & ~_drop).sum())} computed without the excluded days.")
 cdat_monthly["year"] = _year_labels(cdat_monthly["time"], water_years)
 
 # %%
@@ -1537,96 +1715,173 @@ cdat_monthly_cal = cdat_monthly.sel(
 cdat_mean_monthly_cal = cdat_monthly_cal.groupby("time.month").mean(skipna=True)
 cdat_mean_monthly_val = cdat_monthly_val.groupby("time.month").mean(skipna=True)
 
+# Ship the calibration gage-months behind the mean-monthly values (the months
+# with an observed monthly mean), so the forward run averages its simulated
+# monthly values over exactly the same months.
+_mm = cdat_monthly_cal["discharge"].transpose("poi_gage_id", "time").to_pandas().stack()
+_mm = _mm[_mm.notna()].reset_index()[["poi_gage_id", "time"]]
+_mm["time"] = pd.to_datetime(_mm["time"]).dt.strftime("%Y-%m-%d")
+_mm.to_csv(ancillary_dir / "streamflow_mean_mon_months.csv", index=False)
+
 # %%
 cdat_mean_monthly_cal = cdat_mean_monthly_cal.fillna(-9999)
 cdat_mean_monthly_val = cdat_mean_monthly_val.fillna(-9999)
 cdat_monthly = cdat_monthly.fillna(-9999)
 cdat_5day = cdat_5day.fillna(-9999)
 
-# %%
-# streamflow_daily is followed by a suffix: "efc"_"high_low" integers
-# efc [1, 2, 3, 4, 5] are ['Large flood', 'Small flood', 'High flow pulse', 'Low flow', 'Extreme low flow']
-# high_low [1, 2, 3] are ['Low flow', 'Ascending limb', 'Descending limb']
+# %% [markdown]
+# ## Write the streamflow observations
+# Written in this order, which the forward run repeats exactly: 5-day, daily,
+# monthly, mean-monthly. `modelobs.dat` is read line by line against `allobs.dat`,
+# so the order must not change.
+#
+# **No-data values are left out, to keep PEST++ IES efficient.** A gage with no
+# observed flow for a 5-day bin, day, month or calendar month gets no observation
+# at all, rather than a `-9999` placeholder. The placeholders carried zero weight
+# and added nothing to the fit, but each one was still a column in every PEST++
+# IES ensemble (the observation+noise ensemble and the simulated-output ensemble
+# of every iteration) and a line in every run's model output. Leaving them out
+# makes the observation set and those files smaller, so the runs need less
+# memory and disk and read and write less. On the SandyRiver setup with daily
+# streamflow they were 32,336 of 127,347 observations, about a quarter.
+#
+# The forward run has no observed data, so it cannot work out which gage/time
+# pairs were kept. Each family's kept pairs are shipped as
+# `ancillary/<family>_obs_index.csv` (columns `poi_gage_id` and `key`, where
+# `key` is the date, or the calendar month for mean-monthly), in the order they
+# are written here. The forward run writes its simulated values for exactly
+# those rows, in that order.
+#
+# Observation names:
+# - `streamflow_5day_<efc>_<high_low>:YYYY_M_D:<gage>`
+# - `streamflow_daily_<efc>_<high_low>:YYYY_M_D:<gage>`
+# - `streamflow_mon:YYYY_M:<gage>`
+# - `streamflow_mean_mon:M:<gage>`
+#
+# efc codes 1 to 5 are Large flood, Small flood, High flow pulse, Low flow and
+# Extreme low flow. high_low codes 1 to 3 are Low flow, Ascending limb and
+# Descending limb.
 
+# %%
+def _date_label(t):
+    return f"{t.year}_{t.month}_{t.day}"
+
+
+def _date_key(t):
+    return t.strftime("%Y-%m-%d")
+
+
+def write_streamflow_obs(family, ds, tdim, label, key, with_efc=False, log_offset=None):
+    """Append one streamflow family to allobs.dat and ship its observation index.
+
+    With ``log_offset`` (``c``) the value written is ``log10(Q + c)`` instead
+    of ``Q``; the forward run writes its simulated values the same way.
+
+    ``ds`` holds ``discharge`` (and ``efc`` / ``high_low`` when ``with_efc``) on
+    (poi_gage_id, ``tdim``). Rows are written gage outer, time inner. A value
+    that is NaN or -9999 (no observed flow) is not written. ``label(t)`` gives
+    the time part of the observation name, ``key(t)`` the value shipped to the
+    forward run in ``ancillary/<family>_obs_index.csv``.
+    """
+    q = ds["discharge"].transpose("poi_gage_id", tdim).values.astype(float)
+    if with_efc:
+        codes = {}
+        for v in ("efc", "high_low"):
+            c = ds[v].transpose("poi_gage_id", tdim).values.astype(float)
+            codes[v] = np.where(np.isfinite(c), c, -9999).astype(int)
+    gages = [str(g) for g in ds["poi_gage_id"].values]
+    tvals = ds.indexes[tdim]
+    labels = [label(t) for t in tvals]
+    keys = [key(t) for t in tvals]
+    no_data = ~np.isfinite(q) | (q == -9999)
+    rows = []
+    with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
+        for g, gage in enumerate(gages):
+            for t in range(len(tvals)):
+                if no_data[g, t]:
+                    continue
+                name = family
+                if with_efc:
+                    name += f"_{codes['efc'][g, t]}_{codes['high_low'][g, t]}"
+                v = q[g, t] if log_offset is None else np.log10(max(q[g, t], 0.0) + log_offset)
+                ofp.write(f"{name}:{labels[t]}:{gage}          {v}\n")
+                rows.append((gage, keys[t]))
+    pd.DataFrame(rows, columns=["poi_gage_id", "key"]).to_csv(
+        ancillary_dir / f"{family}_obs_index.csv", index=False
+    )
+    print(
+        f"{family}: wrote {len(rows)} observations, left out {int(no_data.sum())} "
+        f"no-data values ({len(gages)} gages x {len(tvals)} {tdim} steps)"
+        + ("" if log_offset is None else f"; values written as log10(Q + {log_offset:g})")
+    )
+
+
+# %%
 # Only the calibration (odd) years are written to allobs.dat; validation
 # (even) years are omitted here.
-cdat_5day_cal = cdat_5day.isel(
-    time=np.isin(_year_labels(cdat_5day["time"], water_years), cal_years)
-)
+if USE_STREAMFLOW_5DAY:
+    # These bins MUST come from cdat_5day_cal (the calibration-year-only object)
+    # -- not the pre-filter cdat_5day, whose resample can carry a few even-year
+    # boundary bin labels.
+    cdat_5day_cal = cdat_5day.isel(
+        time=np.isin(_year_labels(cdat_5day["time"], water_years), cal_years)
+    )
+    write_streamflow_obs(
+        "streamflow_5day", cdat_5day_cal, "time", _date_label, _date_key, with_efc=True
+    )
+else:
+    print(
+        "streamflow_5day observations not written (streamflow_choice: 5day is false)."
+    )
 
-# Ship the surviving 5-day bin time index so the remote forward_run can emit
-# modeled streamflow_5day values for EXACTLY these bins (and no others). The
-# forward run has no observed data, so it cannot reproduce which 5-day bins were
-# dropped for missing observations; it reads this list and selects the same bins
-# from its own 5-day-resampled seg_outflow. These bins MUST come from
-# cdat_5day_cal (the calibration-year-only object that drives the streamflow_5day
-# observation names below) -- not the pre-filter cdat_5day, whose resample can
-# carry a few even-year boundary bin labels that are excluded from the obs.
-_bins_5day = pd.DataFrame(
-    {"time": pd.DatetimeIndex(cdat_5day_cal["time"].values).strftime("%Y-%m-%d")}
-)
-_bins_5day.to_csv(ancillary_dir / "streamflow_5day_bins.csv", index=False)
-
-# set up the indices in sequence
-inds = [
-    f'_{int(cdat_5day_cal["efc"].sel(poi_gage_id=j, time=i).item())}_{int(cdat_5day_cal["high_low"].sel(poi_gage_id=j, time=i).item())}:{i.year}_{i.month}_{i.day}:{j}'
-    for j in cdat_5day_cal.indexes["poi_gage_id"]
-    for i in cdat_5day_cal.indexes["time"]
-]
-
-# get the variable names
-# dvs = list(cdat_5day_cal.keys())
-
-varvals = np.ravel(
-    cdat_5day_cal["discharge"], order="C"
-)  # flattens the 2D array to a 1D array
-
-with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
-    [
-        ofp.write(f"streamflow_5day{i}          {j}\n")
-        for i, j in zip(inds, varvals, strict=True)
-    ]
+# %% [markdown]
+# ### Daily streamflow observations
+# One observation per gage per day with observed flow, written directly after the
+# 5-day block. `cdat_cal_daily` was filtered to the calibration years above, so
+# no validation-year day is written. The forward run omits the
+# `_<efc>_<high_low>` suffix (the model has no EFC classification); notebook 02's
+# consistency check strips it.
 
 # %%
-# Now write to the pest obs file
-# Only the calibration (odd) years are written to allobs.dat; validation
-# (even) years are omitted here. cdat_monthly carries a "year" coordinate, so
-# select on both time and year (matching the cdat_monthly_cal idiom above).
-cdat_monthly_cal_write = cdat_monthly.sel(
-    time=cdat_monthly.year.isin(cal_years).values,
-    year=cdat_monthly.year.isin(cal_years),
-)
-
-inds = [
-    f"{i.year}_{i.month}:{j}"
-    for j in cdat_monthly_cal_write.indexes["poi_gage_id"]
-    for i in cdat_monthly_cal_write.indexes["time"]
-]  # set up the indices in sequence
-varvals = np.ravel(
-    cdat_monthly_cal_write["discharge"], order="F"
-)  # flattens the 2D array to a 1D array--just playing
-
-with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
-    [
-        ofp.write(f"streamflow_mon:{i}          {j}\n")
-        for i, j in zip(inds, varvals, strict=True)
-    ]
+if USE_STREAMFLOW_DAILY:
+    write_streamflow_obs(
+        "streamflow_daily",
+        cdat_cal_daily[["discharge", "efc", "high_low"]],
+        "time",
+        _date_label,
+        _date_key,
+        with_efc=True,
+        log_offset=DAILY_LOG_OFFSET,
+    )
+else:
+    print(
+        "streamflow_daily observations not written (streamflow_choice: daily is false)."
+    )
 
 # %%
-inds = [
-    f"{i}:{j}"
-    for j in cdat_mean_monthly_cal.indexes["poi_gage_id"]
-    for i in cdat_mean_monthly_cal.indexes["month"]
-]
-varvals = np.ravel(
-    cdat_mean_monthly_cal["discharge"], order="F"
-)  # flattens the 2D array to a 1D array
+# Monthly time series. Only the calibration (odd) years are written; cdat_monthly
+# carries a "year" coordinate, so select on both time and year (matching the
+# cdat_monthly_cal idiom above).
+if USE_STREAMFLOW_MONTHLY:
+    cdat_monthly_cal_write = cdat_monthly.sel(
+        time=cdat_monthly.year.isin(cal_years).values,
+        year=cdat_monthly.year.isin(cal_years),
+    )
+    write_streamflow_obs(
+        "streamflow_mon",
+        cdat_monthly_cal_write,
+        "time",
+        lambda t: f"{t.year}_{t.month}",
+        _date_key,
+    )
+else:
+    print(
+        "streamflow_mon observations not written (streamflow_choice: monthly is false)."
+    )
 
-with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
-    [
-        ofp.write(f"streamflow_mean_mon:{i}          {j}\n")
-        for i, j in zip(inds, varvals, strict=True)
-    ]
+# %%
+# Mean-monthly climatology (calibration years). Always written.
+write_streamflow_obs("streamflow_mean_mon", cdat_mean_monthly_cal, "month", str, str)
 
 # %%
 # inds = [

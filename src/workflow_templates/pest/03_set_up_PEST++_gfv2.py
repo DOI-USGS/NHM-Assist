@@ -265,15 +265,11 @@ print(f"The default value of obgnme is set to {list(set(obs['obgnme']))}.")
 # %%
 obs.loc[obs.obsnme.str.startswith("actet_mon"), "obgnme"] = "actet_mon"
 
-obs.loc[obs.obsnme.str.startswith("actet_mean_mon"), "obgnme"] = "actet_mean_mon"
 
 obs.loc[obs.obsnme.str.startswith("recharge_ann"), "obgnme"] = "recharge_ann"
 
 obs.loc[obs.obsnme.str.startswith("soil_moist_mon"), "obgnme"] = "soil_moist_mon"
 
-obs.loc[obs.obsnme.str.startswith("soil_moist_mean_mon"), "obgnme"] = (
-    "soil_moist_mean_mon"
-)
 
 obs.loc[obs.obsnme.str.startswith("soil_moist_ann"), "obgnme"] = "soil_moist_ann"
 
@@ -314,6 +310,23 @@ obs.loc[obs.obsnme.str.startswith("streamflow_5day_4_1"), "obgnme"] = (
 obs.loc[obs.obsnme.str.startswith("streamflow_5day_5_1"), "obgnme"] = (
     "streamflow_5day_ex_low"
 )
+# Daily streamflow uses the same EFC / hydrograph-position classes as 5-day. Only
+# the family prefix differs: streamflow_daily_<efc>_<hl>:YYYY_M_D:<gage>.
+_efc_hl_to_class = {
+    "1_2": "large_ascnd",
+    "1_3": "large_dscnd",
+    "2_2": "small_ascnd",
+    "2_3": "small_dscnd",
+    "3_1": "low",
+    "3_2": "pulse_ascnd",
+    "3_3": "pulse_dscnd",
+    "4_1": "low",
+    "5_1": "ex_low",
+}
+for _code, _cls in _efc_hl_to_class.items():
+    obs.loc[obs.obsnme.str.startswith(f"streamflow_daily_{_code}"), "obgnme"] = (
+        f"streamflow_daily_{_cls}"
+    )
 obs.loc[obs.obsnme.str.startswith("streamflow_mon"), "obgnme"] = "streamflow_mon"
 
 obs.loc[obs.obsnme.str.startswith("streamflow_mean_mon"), "obgnme"] = (
@@ -351,7 +364,7 @@ print(
 # %%
 obs_group = "streamflow_nodata"
 mask_efc_error = (
-    (obs.obsnme.str.startswith("streamflow_5day"))
+    (obs.obsnme.str.startswith(("streamflow_5day", "streamflow_daily")))
     & (obs.obsnme.str.contains("-1"))
     & (obs["obsval"] != -9999)
 )
@@ -373,23 +386,26 @@ else:
 # group. Any observation with discharge = 0 should be in `streamflow_daily_ex_low`.
 
 # %%
-obs_group = "streamflow_5day_ex_low"
-mask = (obs.obsnme.str.startswith("streamflow_5day")) & (obs.obsval == 0)
+for _fam in ("streamflow_5day", "streamflow_daily"):
+    obs_group = f"{_fam}_ex_low"
+    # zero flow is log10(c) when the family is log-transformed
+    _zero = np.log10(SF_LOG_OFFSETS[_fam]) if _fam in SF_LOG_OFFSETS else 0.0
+    mask = (obs.obsnme.str.startswith(_fam)) & np.isclose(obs.obsval, _zero)
 
-obgnme_list = list(set(obs.loc[mask, "obgnme"]))
+    obgnme_list = list(set(obs.loc[mask, "obgnme"]))
 
-if len(obgnme_list) == 0:
-    print(f"[PASS]: No '0' streamflow observations found — nothing to reassign.")
-elif len(obgnme_list) == 1 and obgnme_list[0] == "streamflow_5day_ex_low":
-    print(f"[PASS]: All '0' streamflow observations are in {obs_group}.")
-else:
-    change_list = [x for x in obgnme_list if x != obs_group]
-    chang_mask = (mask) & (obs["obgnme"].isin(change_list))
+    if len(obgnme_list) == 0:
+        print(f"[PASS]: No '0' {_fam} observations found - nothing to reassign.")
+    elif len(obgnme_list) == 1 and obgnme_list[0] == obs_group:
+        print(f"[PASS]: All '0' {_fam} observations are in {obs_group}.")
+    else:
+        change_list = [x for x in obgnme_list if x != obs_group]
+        chang_mask = (mask) & (obs["obgnme"].isin(change_list))
 
-    print(
-        f"[WARNING]: '0' value streamflows were found in {len(chang_mask)} observations in groups {change_list}.",
-        f"The obgnme for these observations will be changes to {obs_group}.",
-    )
+        print(
+            f"[WARNING]: '0' value streamflows were found in {len(chang_mask)} observations in groups {change_list}.",
+            f"The obgnme for these observations will be changes to {obs_group}.",
+        )
 
 # %%
 obgnme_list
@@ -577,6 +593,16 @@ obs_sdbnds = pd.read_csv(
 
 obs_sdbnds.set_index("obsgroup", inplace=True, drop=False)
 obs_sdbnds.rename(columns={"obsgroup": "obgnme"}, inplace=True)
+
+# Streamflow families written as log10(Q + c) by notebook 01 (shipped in
+# ancillary/streamflow_obs_config.csv). For those groups `noise_percent` and
+# `wt_percent` in Observation_standard_deviation.csv are standard deviations in
+# log10 units (0.06 = a factor of 1.15 on Q + c, about +/-15%), not fractions.
+from assist.pest import basin_target_choices as btc
+
+SF_LOG_OFFSETS = btc.streamflow_log_offsets(ancillary_dir)
+SF_LOG_PREFIXES = tuple(SF_LOG_OFFSETS)
+print(f"streamflow families on log10(Q + c): {SF_LOG_OFFSETS or 'none'}")
 obs_sdbnds
 
 # cleaning up: strip removes the extra spaces and /n etc
@@ -656,8 +682,7 @@ obs.loc[obs.obgnme.str.startswith("obgnme")]
 # |---|---|---|
 # | `recharge_ann` | 0.05 | absolute (normalized) |
 # | `soil_moist_ann` | 0.10 | absolute (normalized) |
-# | `soil_moist_mean_mon` | 0.10 | absolute (normalized) |
-# | `actet_mean_mon` | 0.2 x observation value | relative (in/day) |
+# | `soil_moist_mon` | 0.10 | absolute (normalized) |
 # | `actet_mon` | 0.2 x observation value | relative (in/day) |
 # | `runoff_mon` | 0.3 x observation value | relative (cfs) |
 # | `swe_monthly` | larger of 0.2 x observation value and 0.01 | relative with absolute backstop |
@@ -667,7 +692,7 @@ obs.loc[obs.obgnme.str.startswith("obgnme")]
 # `runoff_mon`). Those old values set the whole SD; here they are only a
 # minimum, and larger ensemble SDs are kept as they are. For the SandyRiver
 # ensemble the floors lifted roughly 46% (`recharge_ann`), 26% (`soil_moist_ann`),
-# 38% (`soil_moist_mean_mon`), 33% (`actet_mean_mon`), 34% (`runoff_mon`) and
+# 34% (`runoff_mon`) and
 # 22% (`swe_monthly`) of observations. The share affected will differ for other
 # models, and the notebook prints the actual count for each group when it runs.
 #
@@ -684,7 +709,10 @@ for cn, _ in obs.groupby("obgnme"):
 for cn, _ in obs.groupby("obgnme"):
     print(cn)
     mask_cn = obs.obgnme == cn
-    if "streamflow" in cn:
+    if "streamflow" in cn and SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES):
+        # Log-transformed streamflow: one SD in log10 units for the whole group
+        obs.loc[mask_cn, "standard_deviation"] = obs_sdbnds.loc[cn, "noise_percent"]
+    elif "streamflow" in cn:
         # Streamflow: fraction of the observation value, set per group in the csv
         obs_group_percent = obs_sdbnds.loc[cn, "noise_percent"]
         obs.loc[mask_cn, "standard_deviation"] = obs_group_percent * (
@@ -716,9 +744,8 @@ SD_FLOORS = {
     # normalized groups (about 0 to 1): absolute floor
     "recharge_ann": {"abs": 0.05},
     "soil_moist_ann": {"abs": 0.10},
-    "soil_moist_mean_mon": {"abs": 0.10},
+    "soil_moist_mon": {"abs": 0.10},
     # groups with units: floor relative to each observation's value
-    "actet_mean_mon": {"rel": 0.2},
     "actet_mon": {"rel": 0.2},
     "runoff_mon": {"rel": 0.3},
     # relative floor, plus an absolute backstop for snow-free months (value ~ 0)
@@ -763,7 +790,7 @@ obs.loc[obs.isnull().any(axis=1)]
 # ## Set Observation Weights
 # Weights control the relative influence of each observation on the objective function.
 # Streamflow weights are inversely proportional to flow magnitude (per gage), and so
-# are the weights for the HRU `runoff_mon` group (see below). The other HRU
+# are the weights for the HRU `runoff_mon` and `swe_monthly` groups (see below). The other HRU
 # observation groups use a flat group-level weight. Validation observations and
 # no-data observations receive zero weight.
 #
@@ -774,10 +801,15 @@ obs.loc[obs.isnull().any(axis=1)]
 # same form the streamflow groups use. This matches the relative standard deviation
 # set for the group above.
 #
+# **`swe_monthly` also uses relative weights**, for the same reason: with a flat
+# weight the largest SWE months (for example the Mt. Hood glacier HRUs) dominate
+# phi. The weight is `1 / (wt_percent x max(obsval, SWE_MONTHLY_FLOOR_IN))`, with
+# the floor in inches. Snow-free months (obsval 0) get the floor weight.
+#
 # **Streamflow weights are also scaled by gage observation count** (end of the
 # weights cell, controlled by `GAGE_COUNT_WT_EXPONENT`). Notebook 05 rebalances whole
 # groups, not the gages inside them, and gages with long records otherwise give most
-# of the phi. The scaling is done separately for the 5-day, monthly and mean monthly
+# of the phi. The scaling is done separately for the 5-day, daily, monthly and mean monthly
 # observations, so each type is balanced across gages on its own.
 #
 # `RUNOFF_MON_FLOOR_CFS` (next cell) sets the flow below which every observation
@@ -792,15 +824,20 @@ obs.loc[obs.isnull().any(axis=1)]
 # enormous weights. Change these for domains whose flows are on a different scale.
 #
 # - `RUNOFF_MON_FLOOR_CFS`: the HRU `runoff_mon` group.
-# - `STREAMFLOW_FLOOR_CFS`: all streamflow groups (5-day, monthly, mean monthly).
+# - `STREAMFLOW_FLOOR_CFS`: all streamflow groups (5-day, daily, monthly, mean monthly).
 #   Lowering it makes near-dry gages much more influential, because the weight at
 #   the floor is 1 / (wt_percent x floor). Check the per-gage weight ranges
 #   printed below, and how many observations fall at or under the floor.
 RUNOFF_MON_FLOOR_CFS = 1.0
 STREAMFLOW_FLOOR_CFS = 5.0
+# - `SWE_MONTHLY_FLOOR_IN`: the HRU `swe_monthly` group (inches). Months with SWE
+#   below this (including snow-free months at 0) all get the weight of an
+#   observation AT the floor. Lowering it raises the penalty on simulated snow in
+#   months when the target is about 0. Check the swe_monthly phi by HRU after a run.
+SWE_MONTHLY_FLOOR_IN = 2.0
 
 # Exponent for the gage-count weight scaling applied after the streamflow weights
-# are set (end of the weights cell below). Within each observation type (5-day,
+# are set (end of the weights cell below). Within each observation type (5-day, daily,
 # monthly, mean monthly), each gage's weights are multiplied by
 #     (n_gage / median_n_over_gages) ** (-GAGE_COUNT_WT_EXPONENT)
 # where n is that gage's number of weighted observations of that type. Gages with
@@ -820,6 +857,18 @@ for cn, _ in obs.groupby("obgnme"):
         """
         Assign weight value for observatons in the obsevation group name "streamflow_no_data".
         """
+        if SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES) and cn != "streamflow_nodata":
+            # Log-transformed streamflow (log10(Q + c)): a residual is already a
+            # relative error, so every observation in the group gets the same
+            # weight, 1 / wt_percent (wt_percent is an SD in log10 units). No flow
+            # floor is needed. The gage-count scaling below still applies.
+            mask_cn = obs.obgnme == cn
+            obs.loc[mask_cn, "weight"] = 1.0 / obs_sdbnds.loc[cn, "wt_percent"]
+            print(
+                f"Observation weights {cn}: flat {1.0 / obs_sdbnds.loc[cn, 'wt_percent']:.4g} "
+                f"(log10 scale) for n={int(mask_cn.sum())}"
+            )
+            continue
         if cn == "streamflow_nodata" or "_val" in cn:
             mask_cn = obs.obgnme == cn
             obs.loc[mask_cn, "weight"] = 0
@@ -910,6 +959,26 @@ for cn, _ in obs.groupby("obgnme"):
             f"{RUNOFF_MON_FLOOR_CFS} cfs floor share the maximum weight)"
         )
 
+    elif cn == "swe_monthly":
+        # HRU monthly SWE (inches): relative weights, flat below the floor.
+        # 1 / (wt_percent * max(obsval, floor)) -- same form as runoff_mon and streamflow.
+        # Snow-free months (obsval 0) get the weight of an observation AT the floor.
+        obs_group_percent = obs_sdbnds.loc[cn, "wt_percent"]
+        mask_cn = (obs.obgnme == cn) & (obs["obsval"] >= 0)
+        obs.loc[mask_cn, "weight"] = 1 / (
+            obs_group_percent
+            * obs.loc[mask_cn, "obsval"].clip(lower=SWE_MONTHLY_FLOOR_IN)
+        )
+
+        n_floored = int((obs.loc[mask_cn, "obsval"] < SWE_MONTHLY_FLOOR_IN).sum())
+        min_val = obs.loc[mask_cn, "weight"].min()
+        max_val = obs.loc[mask_cn, "weight"].max()
+        print(
+            f"Observation weights {cn} range {min_val} to {max_val} for n={int(mask_cn.sum())} "
+            f"(relative weights; {n_floored} observations below the "
+            f"{SWE_MONTHLY_FLOOR_IN} in floor share the maximum weight)"
+        )
+
     else:  # For all other groups that are not streamflow (do these even matter here b/c of inequality calibration:
         obs_group_percent = obs_sdbnds.loc[cn, "wt_percent"]
         mask_cn = (obs.obgnme == cn) & (obs["obsval"] >= 0)
@@ -935,14 +1004,15 @@ if GAGE_COUNT_WT_EXPONENT != 0:
     _is_sf = obs.obgnme.str.startswith("streamflow_") & (obs.weight > 0)
     _family = pd.Series("", index=obs.index)
     _family[obs.obgnme.str.startswith("streamflow_5day")] = "5-day"
+    _family[obs.obgnme.str.startswith("streamflow_daily")] = "daily"
     _family[obs.obgnme == "streamflow_mon"] = "monthly"
     _family[obs.obgnme == "streamflow_mean_mon"] = "mean monthly"
     _unknown = sorted(obs.loc[_is_sf & (_family == ""), "obgnme"].unique())
     if _unknown:
         print(
-            f"[Note] Not gage-count scaled (not 5-day/monthly/mean monthly): {_unknown}"
+            f"[Note] Not gage-count scaled (not 5-day/daily/monthly/mean monthly): {_unknown}"
         )
-    for _fam in ["5-day", "monthly", "mean monthly"]:
+    for _fam in ["5-day", "daily", "monthly", "mean monthly"]:
         _m = _is_sf & (_family == _fam)
         if not _m.any():
             continue
@@ -1033,6 +1103,68 @@ else:
     )
 
 # %% [markdown]
+# #### Zero-weight HRU runoff inside calibration-gage contributing areas (optional)
+#
+# The `runoff_mon` targets are HRU-scale values. In the area that drains to a
+# calibration gage, the gage's streamflow observations already constrain the same
+# water, so the HRU runoff targets there are redundant and can conflict with the
+# gage. Setting `ZERO_WEIGHT_RUNOFF_IN_GAGE_AREAS = True` gives zero weight to the
+# `runoff_mon` observations of every HRU upstream of a calibration gage.
+#
+# - **Calibration gage** means a gage with at least one streamflow observation that
+#   carries weight at this point (no-data and validation groups are already zero).
+# - **Contributing area** is the gage's own segment plus all upstream segments, the
+#   same topology walk used by `hru_runoff_bias_check`. Gages are nested, so an HRU
+#   upstream of any calibration gage is zero-weighted.
+# - Zero-weighted observations stay in the control file, so they are still simulated
+#   and can be plotted and evaluated.
+# - Check the printed count. If few `runoff_mon` observations keep weight, the group
+#   no longer constrains much of the model, and notebook 05 will rescale what is left.
+
+# %%
+ZERO_WEIGHT_RUNOFF_IN_GAGE_AREAS = False
+import json
+from assist.pest.runoff_bias_check import contributing_nhm_ids
+
+if ZERO_WEIGHT_RUNOFF_IN_GAGE_AREAS:
+    with open(pestpp_model_dir / "parameters.json") as _f:
+        _params = json.load(_f)
+    _cal_gages = sorted(
+        obs.loc[
+            obs.obgnme.str.startswith("streamflow_") & (obs.weight > 0), "poi_group"
+        ].unique()
+    )
+    _area_hrus = set()
+    _skipped = []
+    for _g in _cal_gages:
+        try:
+            _ids, _ = contributing_nhm_ids(_g, _params)
+        except KeyError:
+            _skipped.append(_g)
+            continue
+        _area_hrus.update(_ids)
+        con.print(f"gage {_g}: {len(_ids)} contributing HRUs")
+    if _skipped:
+        con.print(
+            f"[yellow]Not in poi_gage_id of parameters.json, skipped: {_skipped}[/yellow]"
+        )
+    _hru_of_obs = pd.to_numeric(obs["poi_group"], errors="coerce")
+    _m = (obs.obgnme == "runoff_mon") & _hru_of_obs.isin(list(_area_hrus))
+    _n_weighted = int((obs.loc[_m, "weight"] > 0).sum())
+    obs.loc[_m, "weight"] = 0.0
+    _n_left = int(((obs.obgnme == "runoff_mon") & (obs.weight > 0)).sum())
+    con.print(
+        f"[bold]runoff_mon:[/bold] {len(_area_hrus)} HRUs lie upstream of "
+        f"{len(_cal_gages) - len(_skipped)} calibration gage(s). {int(_m.sum())} "
+        f"observations ({_n_weighted} previously weighted) now have weight 0; "
+        f"{_n_left} runoff_mon observations keep weight."
+    )
+    if _n_left == 0:
+        con.print("[red]No runoff_mon observations keep weight.[/red]")
+else:
+    con.print("ZERO_WEIGHT_RUNOFF_IN_GAGE_AREAS = False; runoff_mon weights unchanged.")
+
+# %% [markdown]
 # #### Zero-weight validation observations
 
 # %%
@@ -1054,6 +1186,41 @@ else:
 #         )
 #     ].obgnme
 # ]
+
+# %% [markdown]
+# #### Zero-weight the driver/observation conflict days (from notebook 01)
+#
+# Notebook 01 tests the daily streamflow targets against the prior ensemble of
+# an earlier calibration run and records the days the user chose to exclude in
+# `ancillary/forcing_flags.csv` (`excluded` column; see "Driver/observation
+# conflicts in the daily streamflow" in notebook 01 for the rules and settings).
+# Those daily targets are kept in the control file with **weight 0**, so PEST++
+# still reports their simulated values, but they no longer count in phi. Notebook
+# 01 has already left them out of the monthly and mean-monthly targets. To change
+# which days are excluded, change the settings in notebook 01 and re-run it.
+
+# %%
+from assist.pest import forcing_flags as ff
+
+_ff_path = ancillary_dir / ff.FLAGS_CSV
+if not _ff_path.is_file():
+    con.print(f"[yellow]{_ff_path.name} not found (notebook 01 has not run the test); "
+              "no driver/observation conflict days zero-weighted.[/yellow]")
+else:
+    _ffl = pd.read_csv(_ff_path, dtype={"gage": str})
+    _excl = (_ffl.loc[_ffl["excluded"].astype(str).str.lower() == "true", "obsnme"]
+             if "excluded" in _ffl.columns else pd.Series(dtype=str))
+    _hit = obs.obsnme.isin(_excl)
+    obs.loc[_hit, "weight"] = 0.0
+    _missing = int((~_excl.isin(obs.obsnme)).sum())
+    con.print(
+        f"Driver/observation conflicts: {len(_ffl)} days flagged in notebook 01, "
+        f"{len(_excl)} excluded; {int(_hit.sum())} daily targets set to weight 0"
+        + (f" ([red]{_missing} excluded names not found in this control file[/red]; "
+           "re-run notebook 01)" if _missing else "")
+    )
+    if _hit.any():
+        display(obs.loc[_hit].groupby("obgnme").size().rename("zero-weighted").to_frame())
 
 # %% [markdown]
 # #### Validate weights (check for negatives, NaN, inf)

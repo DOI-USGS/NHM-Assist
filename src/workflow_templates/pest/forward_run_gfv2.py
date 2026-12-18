@@ -128,6 +128,54 @@ def _read_water_years_flag(ancillary_dir, default=False):
     return token == "true"
 
 
+def _read_streamflow_use(ancillary_dir):
+    """Read which streamflow families notebook 01 wrote to allobs.dat.
+
+    Contract: streamflow_obs_config.csv has columns `family` (daily, 5day,
+    monthly) and `use` ('true' or 'false'). Missing file, or a family not
+    listed -> used (True), so a forward run shipped without the file writes every
+    family, as before this setting existed. `monthly` covers streamflow_mon
+    only; streamflow_mean_mon is always written.
+    """
+    use = {"daily": True, "5day": True, "monthly": True}
+    p = ancillary_dir / "streamflow_obs_config.csv"
+    if not p.exists():
+        con.print(
+            f"[yellow]streamflow_obs_config.csv not found in {ancillary_dir}; "
+            "using all streamflow families.[/yellow]"
+        )
+        return use
+    cfg = pd.read_csv(p, dtype=str)
+    for fam, val in zip(cfg["family"].str.strip(), cfg["use"].str.strip().str.lower()):
+        if fam not in use:
+            raise ValueError(f"{p}: unknown streamflow family {fam!r}")
+        if val not in ("true", "false"):
+            raise ValueError(f"{p}: use for {fam!r} must be true or false, got {val!r}")
+        use[fam] = val == "true"
+    return use
+
+
+def _read_streamflow_log_offsets(ancillary_dir):
+    """``{family: offset}`` for the streamflow families notebook 01 wrote as
+    log10(Q + offset) (columns ``transform`` / ``offset`` of
+    streamflow_obs_config.csv). Missing file or column -> {} (all in cfs)."""
+    p = ancillary_dir / "streamflow_obs_config.csv"
+    if not p.exists():
+        return {}
+    cfg = pd.read_csv(p, dtype=str)
+    if "transform" not in cfg.columns:
+        return {}
+    out = {}
+    for fam, tr, off in zip(cfg["family"].str.strip(),
+                            cfg["transform"].fillna("none").str.strip().str.lower(),
+                            cfg["offset"].fillna("0")):
+        if tr == "log10":
+            out[fam] = float(off)
+        elif tr != "none":
+            raise ValueError(f"{p}: unknown transform {tr!r} for {fam!r}")
+    return out
+
+
 # %%
 sttime = time.time()
 
@@ -691,6 +739,19 @@ rootdir = pl.Path('./')# Path to location of cutouts
 # Read the water_years flag shipped by notebook 00 (ancillary/cal_year_config.csv).
 # Missing/unreadable -> False (legacy calendar-year behavior).
 water_years = _read_water_years_flag(rootdir / "ancillary")
+# Which streamflow families notebook 01 wrote (shipped in ancillary/).
+STREAMFLOW_USE = _read_streamflow_use(rootdir / "ancillary")
+con.print(f"streamflow families written to modelobs.dat: {STREAMFLOW_USE}")
+USE_STREAMFLOW_DAILY = STREAMFLOW_USE["daily"]
+USE_STREAMFLOW_5DAY = STREAMFLOW_USE["5day"]
+USE_STREAMFLOW_MONTHLY = STREAMFLOW_USE["monthly"]
+# Families written as log10(Q + offset), keyed by observation-name family.
+_SF_LOG = _read_streamflow_log_offsets(rootdir / "ancillary")
+STREAMFLOW_LOG_OFFSET = {
+    {"daily": "streamflow_daily", "5day": "streamflow_5day", "monthly": "streamflow_mon"}[k]: v
+    for k, v in _SF_LOG.items()
+}
+con.print(f"streamflow families on log10(Q + c): {STREAMFLOW_LOG_OFFSET or 'none'}")
 
 # %% [markdown]
 # var_output_files = ['hru_actet.nc', 'recharge.nc', 'soil_rechr.nc', 'snowcov_area.nc', 'seg_outflow.nc',]#output files of interest
@@ -792,13 +853,12 @@ seg_outflow_end = '2025-12-31'
 actet_daily = modelobsdat.hru_actet.sel(time=slice(aet_start, aet_end))
 
 # %% [markdown]
-# #### Post-process daily output to match the observation target of "mean monthly"
+# #### Post-process daily output to match the observation target (monthly)
 #
-# The observation file (01_Prepare_observations_gfv2) writes only the
-# `actet_mean_mon` climatology, computed over the calibration (odd) years of the
-# AET period. To match, we restrict the daily AET output to the calibration
-# (odd) years -- the same odd/even split used in notebook 00 -- resample to
-# monthly means, then average by calendar month.
+# The observation file (01_Prepare_observations_gfv2) writes the `actet_mon`
+# monthly series for the calibration (odd) years of the AET period. To match, we
+# restrict the daily AET output to the calibration (odd) years -- the same odd/even
+# split used in notebook 00 -- and resample to monthly means.
 
 # %%
 # Calibration (odd) years for the AET period, matching notebook 00's
@@ -816,34 +876,10 @@ actet_daily_cal = actet_daily.sel(
 # Creates a time series of monthly values (average daily rate for the month)
 actet_monthly = actet_daily_cal.resample(time="m").mean()
 
-# %%
-# Creates a time series of mean monthly (mean of all jan, feb, mar....)
-actet_mean_monthly = actet_monthly.groupby("time.month").mean()
-# Snap floating-point dust (e.g. 6e-31 at effectively-dry HRUs) to 0 so no
-# denormal-scale values reach modelobs.dat.
-actet_mean_monthly = _snap_tiny_to_zero(actet_mean_monthly)
-
-
-# %%
-actet_mean_monthly
-
-# %% [markdown]
-# #### Now write values to the template file
-# `actet_mean_mon` is the first block written to modelobs.dat, so it opens the
-# file ('w') and writes the header, matching allobs.dat in 01.
-
-# %%
-inds = [f'{i}:{j}' for i in actet_mean_monthly.indexes['month'] for j in actet_mean_monthly['nhm_id'].values]
-varvals =  np.ravel(actet_mean_monthly, order = 'C')# flattens the 2D array to a 1D array
-
-# %%
-with open(rootdir / of_name, encoding="utf-8", mode='w') as ofp:
-    ofp.write('obsname    obsval\n') # writing a header for the file
-    [ofp.write(f'actet_mean_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
-
 # %% [markdown]
 # #### Monthly time series (`actet_mon`)
-# Written right after `actet_mean_mon`, the same order as allobs.dat in 01.
+# First block written to modelobs.dat, so it opens the file ('w') and writes the
+# header, matching allobs.dat in 01.
 # `actet_monthly` was resampled from calibration-year days only, so the
 # validation-year months between them are empty (NaN) bins. Keep only the
 # calibration-year months, which are exactly the time steps in AET_monthly.nc.
@@ -857,12 +893,9 @@ actet_monthly_cal = _snap_tiny_to_zero(actet_monthly_cal)
 inds = [f'{i.year}_{i.month}:{j}' for i in actet_monthly_cal.indexes['time'] for j in actet_monthly_cal['nhm_id'].values]
 varvals = np.ravel(actet_monthly_cal, order = 'C')# flattens the 2D array to a 1D array
 # %%
-with open(rootdir / of_name, encoding="utf-8", mode='a') as ofp:
+with open(rootdir / of_name, encoding="utf-8", mode='w') as ofp:
+    ofp.write('obsname    obsval\n') # writing a header for the file
     [ofp.write(f'actet_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
-# %% [markdown]
-# with open(rootdir / of_name, encoding="utf-8", mode='a') as ofp:
-#    [ofp.write(f'g_min_actet_mean_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
-
 # %% [markdown]
 # ### Post Process recharge for calibration use
 # #### Get daily output file from NHM for recharge
@@ -940,13 +973,12 @@ with open(rootdir  / of_name, encoding="utf-8",mode='a') as ofp:
 soil_rechr_daily = modelobsdat.soil_rechr.sel(time=slice(soil_rechr_start, soil_rechr_end))
 
 # %%
-# Soil moisture MEAN-MONTHLY target (soil_moist_mean_mon).
+# Soil moisture MONTHLY target (soil_moist_mon).
 # Match the target construction in notebooks 06/00/01:
 #   1. restrict to calibration (odd) years of the soil-moisture period,
 #   2. resample daily -> monthly mean,
 #   3. normalize per HRU per CALENDAR MONTH to 0-1 (each HRU's Jan values
-#      scaled by that HRU's Jan min/max across years, etc.), and
-#   4. average by calendar month (groupby('time.month').mean()).
+#      scaled by that HRU's Jan min/max across years, etc.).
 soil_rechr_cal_years = _cal_years(soil_rechr_start, soil_rechr_end, water_years)
 soil_rechr_daily_cal = soil_rechr_daily.sel(
     time=np.isin(_year_labels(soil_rechr_daily["time"], water_years), soil_rechr_cal_years)
@@ -975,8 +1007,6 @@ soil_rechr_monthly_norm = _snap_tiny_to_zero(
 )
 
 
-# mean monthly climatology (mean of all Jan, Feb, ... across cal years)
-soil_rechr_mean_monthly = soil_rechr_monthly_norm.groupby('time.month').mean()
 
 # %%
 # Soil moisture ANNUAL target (soil_moist_ann).
@@ -1003,18 +1033,26 @@ soil_rechr_annual_norm = soil_rechr_annual_norm.sel(
 )
 
 
+# %% [markdown]
+# #### Soil moisture monthly time series (`soil_moist_mon`)
+# Written before `soil_moist_ann`, the same order as allobs.dat in 01.
+# `soil_rechr_monthly_norm` is the monthly mean normalized 0-1 per HRU per
+# calendar month. `soil_rechr_monthly` was resampled from
+# calibration-year days only, so the validation-year months between them are empty
+# bins. Keep only the calibration-year months, which are the time steps in
+# Soil_Moisture_monthly.nc.
 # %%
-inds = [f'{i}:{j}' for i in soil_rechr_mean_monthly.indexes['month'] for j in soil_rechr_mean_monthly['nhm_id'].values]
-varvals = np.ravel(soil_rechr_mean_monthly, order = 'C')# flattens the 2D array to a 1D array
-
+soil_rechr_monthly_norm_cal = soil_rechr_monthly_norm.sel(
+    time=np.isin(
+        _year_labels(soil_rechr_monthly_norm["time"], water_years), soil_rechr_cal_years
+    )
+)
+# time outer, HRU inner (C order), matching notebook 01
+inds = [f'{i.year}_{i.month}:{j}' for i in soil_rechr_monthly_norm_cal.indexes['time'] for j in soil_rechr_monthly_norm_cal['nhm_id'].values]
+varvals = np.ravel(soil_rechr_monthly_norm_cal, order = 'C')# flattens the 2D array to a 1D array
 # %%
 with open(rootdir  / of_name, encoding="utf-8",mode='a') as ofp:
-    [ofp.write(f'soil_moist_mean_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
-
-# %%
-# with open(rootdir  / of_name, encoding="utf-8",mode='a') as ofp:
-    # [ofp.write(f'g_min_soil_moist_mean_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
-
+    [ofp.write(f'soil_moist_mon:{i}          {j}\n') for i,j in zip(inds,varvals, strict=True)]
 # %%
 inds = [f'{i.year}:{j}' for i in soil_rechr_annual_norm.indexes['time'] for j in soil_rechr_annual_norm['nhm_id'].values]
 varvals =  np.ravel(soil_rechr_annual_norm, order = 'C')# flattens the 2D array to a 1D array
@@ -1119,8 +1157,9 @@ with open(rootdir   / of_name, encoding="utf-8", mode='a') as ofp:
 # Match notebook 01: subset/reorder to the calibration gages (ohm_cal == 'yes'
 # in the shipped npoigages_cal_list spreadsheet) and use the same period. The
 # EFC/high_low codes are NOT embedded in the model obs names (the instruction
-# file / check_ins_and_outs strips the streamflow_5day EFC suffix), so alignment
-# with allobs.dat is positional: same gages, same order, same time bins.
+# file / check_ins_and_outs strips the EFC suffix), so alignment with allobs.dat
+# is positional: the same gage/time pairs in the same order, read from the
+# observation index files notebook 01 ships.
 import glob as _glob
 _cal_list = _glob.glob(str(rootdir / 'ancillary' / 'npoigages_cal_list*.xlsx')) + \
             _glob.glob(str(rootdir / 'ancillary' / 'npoigages_cal_list*.xls'))
@@ -1148,15 +1187,47 @@ cal_years, val_years = _streamflow_cal_val_years(
 )
 
 # %% [markdown]
-# #### streamflow_5day: 5-day-averaged discharge on the calibration bins
+# #### Streamflow model values, matched to the shipped observation index
 #
-# Mirrors notebook 01: filter the daily series to calibration (odd) years FIRST,
-# then non-overlapping 5-day resample mean. The set of surviving 5-day bins is
-# determined by observed-data availability in 01 (bins with any NaN were
-# dropped); that surviving bin index is shipped as
-# ancillary/streamflow_5day_bins.csv, and we select exactly those bins here so
-# modelobs.dat aligns positionally with allobs.dat. Values are the modeled 5-day
-# mean discharge; the EFC/high_low suffix in the observation name is omitted.
+# Notebook 01 leaves out gage/time pairs with no observed flow (to keep the PEST++
+# IES observation set small) and ships the pairs it wrote, in order, as
+# ancillary/<family>_obs_index.csv. Each block below builds the simulated series
+# the same way 01 built the observations, then writes a value for exactly the
+# rows in that index, in the same order, so modelobs.dat lines up with allobs.dat
+# line by line. Block order: 5-day, daily, monthly, mean-monthly (as in 01). The
+# EFC/high_low suffix in the observation name is omitted.
+
+
+# %%
+def _date_label(t):
+    return f'{t.year}_{t.month}_{t.day}'
+
+
+def _parse_dates(keys):
+    return pd.to_datetime(keys)
+
+
+def write_model_streamflow(family, sim, tdim, label, parse_key):
+    """Append the simulated values for one streamflow family to modelobs.dat.
+
+    ``sim`` has dims poi_gages and ``tdim``. Only the gage/time pairs listed in
+    ancillary/<family>_obs_index.csv are written, in that file's order.
+    """
+    idx = pd.read_csv(rootdir / 'ancillary' / f'{family}_obs_index.csv', dtype=str)
+    keys = list(parse_key(idx['key']))
+    sim = sim.assign_coords(poi_gages=[str(g) for g in sim['poi_gages'].values])
+    pts = sim.sel(
+        poi_gages=xr.DataArray(idx['poi_gage_id'].to_numpy(), dims='obs'),
+        **{tdim: xr.DataArray(np.asarray(keys), dims='obs')},
+    )
+    vals = pts.fillna(-9999).to_numpy()
+    off = STREAMFLOW_LOG_OFFSET.get(family)
+    if off is not None:
+        # same scale as notebook 01 wrote the observations: log10(Q + c)
+        vals = np.where(vals == -9999, -9999, np.log10(np.clip(vals, 0, None) + off))
+    with open(rootdir / of_name, encoding="utf-8", mode='a') as ofp:
+        for gage, k, v in zip(idx['poi_gage_id'], keys, vals, strict=True):
+            ofp.write(f'{family}:{label(k)}:{gage}          {v}\n')
 
 
 # %%
@@ -1165,31 +1236,23 @@ cal_years, val_years = _streamflow_cal_val_years(
 seg_outflow_cal_daily = seg_outflow_daily.sel(
     time=np.isin(_year_labels(seg_outflow_daily["time"], water_years), cal_years)
 )
-seg_outflow_5day = seg_outflow_cal_daily.resample(time='5D').mean()
-
-# Select exactly the surviving 5-day bins that notebook 01 kept (shipped index).
-_bins_5day = pd.to_datetime(
-    pd.read_csv(rootdir / 'ancillary' / 'streamflow_5day_bins.csv')['time']
-).values
-seg_outflow_5day = seg_outflow_5day.sel(time=_bins_5day)
-seg_outflow_5day = seg_outflow_5day.fillna(-9999)
-
-# Put the array in (poi_gages, time) order so the C-order ravel below iterates
-# gage-outer/time-inner -- the SAME layout the obs side uses in notebook 01,
-# whose source (cdat_5day_cal["discharge"]) is already (poi_gage_id, time). The
-# daily seg_outflow arrives (time, poi_gages); without this transpose the
-# C-ravel runs time-outer/gage-inner and mis-assigns every 5-day value to the
-# wrong gage/date name (modelobs.dat then desyncs from allobs.dat positionally).
-seg_outflow_5day = seg_outflow_5day.transpose('poi_gages', 'time')
-assert seg_outflow_5day.dims == ('poi_gages', 'time'), seg_outflow_5day.dims
-
-# outer loop gage, inner loop time; C-order ravel -- matching notebook 01.
-inds = [f'{i.year}_{i.month}_{i.day}:{j}' for j in seg_outflow_5day['poi_gages'].values for i in seg_outflow_5day.indexes['time']]
-varvals = np.ravel(seg_outflow_5day, order = 'C')# flattens the 2D array to a 1D array
+if USE_STREAMFLOW_5DAY:
+    seg_outflow_5day = seg_outflow_cal_daily.resample(time='5D').mean()
+    write_model_streamflow(
+        'streamflow_5day', seg_outflow_5day, 'time', _date_label, _parse_dates
+    )
+else:
+    print("streamflow_5day not written (streamflow_obs_config: 5day is false).")
 
 # %%
-with open(rootdir / of_name, encoding="utf-8", mode='a') as ofp:
-    [ofp.write(f'streamflow_5day:{i}          {j}\n') for i,j in zip(inds,varvals,strict=True)]
+# Daily: the calibration-year daily series. This block MUST stay between the
+# 5-day and monthly blocks.
+if USE_STREAMFLOW_DAILY:
+    write_model_streamflow(
+        'streamflow_daily', seg_outflow_cal_daily, 'time', _date_label, _parse_dates
+    )
+else:
+    print("streamflow_daily not written (streamflow_obs_config: daily is false).")
 
 
 # %% [markdown]
@@ -1197,16 +1260,35 @@ with open(rootdir / of_name, encoding="utf-8", mode='a') as ofp:
 #
 # Monthly mean discharge is built from the full-period daily series (a monthly
 # bin never spans a year boundary, so the cal/val split is applied after the
-# monthly aggregation). streamflow_mon and streamflow_mean_mon_cal are written
-# for calibration (odd) years; streamflow_mean_mon_val for validation (even)
-# years. All flattened in Fortran order (gage outer, time/month inner).
+# monthly aggregation). streamflow_mon and streamflow_mean_mon are written for
+# calibration (odd) years, for the gage/time pairs in their index files.
 
 
 # %%
 # Monthly means over the full period. (seg_outflow is a DataArray, so we do
 # the cal/val split with a boolean mask on time.dt.year rather than adding a
 # 'year' coordinate -- a second index on 'time' would break label selection.)
-seg_outflow_monthly = seg_outflow_daily.resample(time='ME').mean(skipna=True)
+# Driver/observation conflict days excluded in notebook 01
+# (ancillary/forcing_flags.csv, excluded = True) are left out of the monthly
+# means, as on the observed side. Only this copy is masked: the daily targets
+# above were written from the unmasked series (they are zero-weighted, not
+# dropped).
+seg_outflow_for_monthly = seg_outflow_daily
+_ff = rootdir / 'ancillary' / 'forcing_flags.csv'
+if _ff.exists():
+    _x = pd.read_csv(_ff, dtype={'gage': str}, parse_dates=['date'])
+    if 'excluded' in _x.columns:
+        _x = _x[_x['excluded'].astype(str).str.lower() == 'true']
+        if len(_x):
+            _o = seg_outflow_daily.transpose('time', 'poi_gages')
+            _arr = np.array(_o, dtype=float)
+            _ti = pd.DatetimeIndex(_o['time'].values).get_indexer(pd.DatetimeIndex(_x['date']))
+            _gi = pd.Index([str(g) for g in _o['poi_gages'].values]).get_indexer(_x['gage'])
+            _ok = (_ti >= 0) & (_gi >= 0)
+            _arr[_ti[_ok], _gi[_ok]] = np.nan
+            seg_outflow_for_monthly = _o.copy(data=_arr)
+            con.print(f"monthly means: {int(_ok.sum())} excluded gage-days left out")
+seg_outflow_monthly = seg_outflow_for_monthly.resample(time='ME').mean(skipna=True)
 
 # %%
 # Split monthly series into calibration (odd) and validation (even) years
@@ -1216,30 +1298,43 @@ seg_outflow_monthly_val = seg_outflow_monthly.sel(time=np.isin(_mon_year, val_ye
 seg_outflow_monthly_cal = seg_outflow_monthly.sel(time=np.isin(_mon_year, cal_years))
 
 # %%
-seg_outflow_mean_monthly_cal = seg_outflow_monthly_cal.groupby('time.month').mean(skipna=True)
+# Average over the same calibration gage-months as the observed mean-monthly
+# values (shipped by notebook 01; missing file -> every month, as before).
+_mmf = rootdir / 'ancillary' / 'streamflow_mean_mon_months.csv'
+if _mmf.exists():
+    _mm = pd.read_csv(_mmf, dtype={'poi_gage_id': str}, parse_dates=['time'])
+    _m = seg_outflow_monthly_cal.transpose('time', 'poi_gages')
+    _keep = np.zeros(_m.shape, dtype=bool)
+    _ti = pd.DatetimeIndex(_m['time'].values).get_indexer(pd.DatetimeIndex(_mm['time']))
+    _gi = pd.Index([str(g) for g in _m['poi_gages'].values]).get_indexer(_mm['poi_gage_id'])
+    _ok = (_ti >= 0) & (_gi >= 0)
+    _keep[_ti[_ok], _gi[_ok]] = True
+    _mean_src = _m.where(_keep)
+else:
+    _mean_src = seg_outflow_monthly_cal
+seg_outflow_mean_monthly_cal = _mean_src.groupby('time.month').mean(skipna=True)
 seg_outflow_mean_monthly_val = seg_outflow_monthly_val.groupby('time.month').mean(skipna=True)
 
-# Fill NaNs with the -9999 PEST++ no-data sentinel (matching notebook 01).
-seg_outflow_monthly_cal = seg_outflow_monthly_cal.fillna(-9999)
-seg_outflow_mean_monthly_cal = seg_outflow_mean_monthly_cal.fillna(-9999)
-seg_outflow_mean_monthly_val = seg_outflow_mean_monthly_val.fillna(-9999)
+# %%
+if USE_STREAMFLOW_MONTHLY:
+    write_model_streamflow(
+        'streamflow_mon',
+        seg_outflow_monthly_cal,
+        'time',
+        lambda t: f'{t.year}_{t.month}',
+        _parse_dates,
+    )
+else:
+    print("streamflow_mon not written (streamflow_obs_config: monthly is false).")
 
 # %%
-# streamflow_mon: calibration (odd) years only; gage outer, time inner, F-order.
-inds = [f'{i.year}_{i.month}:{j}' for j in seg_outflow_monthly_cal['poi_gages'].values for i in seg_outflow_monthly_cal.indexes['time'] ]
-varvals = np.ravel(seg_outflow_monthly_cal, order = 'F')# flattens the 2D array to a 1D array
-
-# %%
-with open(rootdir   / of_name, encoding="utf-8", mode='a') as ofp:
-    [ofp.write(f'streamflow_mon:{i}          {j}\n') for i,j in zip(inds,varvals,strict=True)]
-
-# %%
-inds = [f'{i}:{j}' for j in seg_outflow_mean_monthly_cal['poi_gages'].values for i in seg_outflow_mean_monthly_cal.indexes['month'] ]
-varvals =  np.ravel(seg_outflow_mean_monthly_cal, order = 'F')# flattens the 2D array to a 1D array
-
-# %%
-with open(rootdir  / of_name, encoding="utf-8", mode='a') as ofp:
-    [ofp.write(f'streamflow_mean_mon:{i}          {j}\n') for i,j in zip(inds,varvals,strict=True)]
+write_model_streamflow(
+    'streamflow_mean_mon',
+    seg_outflow_mean_monthly_cal,
+    'month',
+    str,
+    lambda keys: keys.astype(int),
+)
 
 # %%
 # inds = [f'{i}:{j}' for j in seg_outflow_mean_monthly_val['poi_gages'].values for i in seg_outflow_mean_monthly_val.indexes['month'] ]
