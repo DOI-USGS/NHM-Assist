@@ -2726,6 +2726,16 @@ def make_streamflow_map(
         )
         hru_map.add_child(tooltip_hru)
         hru_map.add_to(m)
+    else:
+        # GFv2: the same "HRUs" layer as the notebook 2 hydrofabric map
+        # (make_hf_map): outlines simplified to 100 m in EPSG:5070, with the
+        # nhm_id / flows-to-segment popup. Listed in the layer control, so it
+        # can be switched on and off.
+        hru_simple = hru_gdf.copy().to_crs("EPSG:5070")
+        hru_simple["geometry"] = hru_simple.geometry.simplify(
+            tolerance=100, preserve_topology=True
+        )
+        create_hru_map(hru_simple.to_crs(crs)).add_to(m)
 
     # Create and add headwater basin boundaries
     if HW_basins is not None:
@@ -3093,9 +3103,12 @@ def create_non_poi_obs_marker_cluster(
 #########
             poi_gage_id = row["poi_gage_id"]
             obs_plot_file = Folium_maps_dir / f"{poi_gage_id}_streamflow_obs.txt"
-            # Read ploty plot of each poi
-            with open(obs_plot_file, "r") as f:
-                div_txt = f.read()
+            # Read ploty plot of each poi, skipping if the file doesn't exist
+            if not obs_plot_file.exists():
+                div_txt = f"<p>No observation plot available for {poi_gage_id}</p>"
+            else:
+                with open(obs_plot_file, "r") as f:
+                    div_txt = f.read()
         
             # Create html code to insert the plotly plot to the folium pop up
             html = (
