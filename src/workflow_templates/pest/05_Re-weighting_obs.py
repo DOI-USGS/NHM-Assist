@@ -1,4 +1,5 @@
-﻿# %%
+# %%
+# %%
 import os
 import sys
 import pathlib as pl
@@ -91,7 +92,8 @@ else:
 
 interrupt_notebook = False
 import matplotlib.pyplot as plt
-plt.rcParams['pdf.fonttype'] = 42
+
+plt.rcParams["pdf.fonttype"] = 42
 
 
 # %%
@@ -168,30 +170,135 @@ num_reals = pst.pestpp_options["ies_num_reals"]
 # 7. (Optional) Write a GSA variant of the control file.
 
 # %% [markdown]
-# ## Define Target Phi Fractions
-# Each key is a pattern matched against observation group names. The values are
-# the target fractional contribution to the total objective function. These must
-# sum to 1.0.
+# ## Targets in This Control File
+# The table lists every target (phi pool) that has observations in
+# `prior_mc_loc.pst`, with the observation groups it covers, how many
+# observations it has, how many of those carry weight, and its current share of
+# phi. Most targets are one observation group. The event-class streamflow groups
+# are pooled by family and flow class: `streamflow_5day_high`, `streamflow_5day_low`,
+# `streamflow_daily_high` and `streamflow_daily_low`.
+#
+# Use the first column as the key in `phi_pool_targets` below. A target this
+# project does not use, or one marked `usable = False` (no weighted
+# observations), can be commented out of the dictionary.
 
 # %%
-phi_new_comps = {
-    "actet_mean_mon": 0.06,
-    "actet_mon": 0.06,
-    "recharge_ann": 0.08,
-    "runoff_mon": 0.1,
-    "swe_monthly": 0.12,
-    "soil_moist_ann": 0.07,
-    "soil_moist_mean_mon": 0.07,
-    "streamflow_mon": 0.12,
-    "streamflow_mean_mon": 0.12,
-    "scnd": 0.05,
-    "_low": 0.15,
+_STREAMFLOW_FAMILIES = ("streamflow_5day_", "streamflow_daily_")
+
+
+def phi_pool(group_name):
+    """Return the phi pool a group belongs to (the group itself unless event-class streamflow)."""
+    for fam in _STREAMFLOW_FAMILIES:
+        if group_name.startswith(fam):
+            return fam + ("low" if group_name.endswith("_low") else "high")
+    return group_name
+
+
+_group_phi = pd.Series(pst.phi_components, dtype=float)
+_pool_members = {}
+for _g in pst.obs_groups:
+    _pool_members.setdefault(phi_pool(_g), []).append(_g)
+# A pool can only be balanced if some member has non-zero phi (zero-weighted
+# groups such as streamflow_nodata cannot be scaled).
+_active_pools = {
+    p: [g for g in members if _group_phi.get(g, 0.0) > 0]
+    for p, members in _pool_members.items()
 }
 
+_obs = pst.observation_data
+_rows = []
+for _p, _members in _pool_members.items():
+    _in_pool = _obs["obgnme"].isin(_members)
+    _rows.append(
+        {
+            "target": _p,
+            "groups": ", ".join(_members) if len(_members) > 1 else "",
+            "n_obs": int(_in_pool.sum()),
+            "n_weighted": int((_in_pool & (_obs["weight"] > 0)).sum()),
+            "phi": float(_group_phi.reindex(_members).fillna(0.0).sum()),
+            "usable": bool(_active_pools[_p]),
+        }
+    )
+target_table = pd.DataFrame(_rows).set_index("target")
+target_table["phi_share"] = target_table["phi"] / target_table["phi"].sum()
+print(
+    target_table.sort_values("phi_share", ascending=False).to_string(
+        float_format=lambda v: f"{v:.4g}"
+    )
+)
+_unusable = [p for p, ok in target_table["usable"].items() if not ok]
+if _unusable:
+    print(f"\nNo weighted observations (leave out of phi_pool_targets): {_unusable}")
+
+# %% [markdown]
+# ## Define Target Phi Fractions
+# Each key is a target name from the table above. The values are the target
+# fractional contribution of that target to the total objective function. Comment
+# out the targets you are not using. The remaining values are rescaled to sum to
+# 1.0, so you can enter them as they stand or as relative weights.
+
 # %%
-phi_new_comps_plot = phi_new_comps.copy()
-phi_new_comps_plot["streamflow_high"] = phi_new_comps_plot.pop("scnd")
-phi_new_comps_plot["streamflow_low"] = phi_new_comps_plot.pop("_low")
+phi_pool_targets = {
+    "actet_mon": 0.12,
+    "recharge_ann": 0.08,
+    "runoff_mon": 0.10,
+    "swe_monthly": 0.12,
+    "soil_moist_ann": 0.07,
+    "soil_moist_mon": 0.07,
+    "streamflow_mon": 0.08,
+    "streamflow_mean_mon": 0.08,
+    # Event-class streamflow pools. The 5-day and daily streamflow observations
+    # each get their own high-flow and low-flow pool, so the four pools below are
+    # balanced independently. "high" pools every group that is not low flow
+    # (large/small/pulse, ascending/descending); "low" pools `*_low` and `*_ex_low`.
+    # Starting split: the former 5-day total (0.05 high, 0.15 low) is divided
+    # evenly between 5-day and daily so every other group keeps its old target.
+    # Change these four numbers to give daily more or less weight; all targets
+    # must still sum to 1.0.
+    # "streamflow_5day_high": 0.025,
+    # "streamflow_5day_low": 0.075,
+    "streamflow_daily_high": 0.065,
+    "streamflow_daily_low": 0.115,
+}
+
+# %% [markdown]
+# ### Expand the pools into observation-group names
+# PEST++ matches each key in `phi_factors.csv` as a substring of the group names
+# and applies the target to the matched groups together. Bare `scnd` and `_low`
+# keys would now match the 5-day and daily groups alike, so the pools could not
+# be balanced separately. Every group is therefore listed by its full name.
+# Within a pool, each group gets a share of the pool target in proportion to its
+# current phi, which keeps the relative balance inside the pool unchanged.
+# The `phi_pool` helper and the `_active_pools` lookup come from the table cell
+# above.
+# %%
+_uncovered = [p for p, m in _active_pools.items() if m and p not in phi_pool_targets]
+if _uncovered:
+    print(
+        f"[NOTE]: weighted targets with no entry in phi_pool_targets: {_uncovered}. "
+        "phi_factors.csv will not balance them. Add them to the dictionary or "
+        "zero their weights if that is not intended."
+    )
+# A key whose target has no weighted observations in this control file (for
+# example the daily pools when daily streamflow is switched off) is dropped.
+_missing = [p for p in phi_pool_targets if not _active_pools.get(p)]
+if _missing:
+    print(
+        f"[WARNING]: no weighted observations for target(s) {_missing}; their "
+        "share is dropped and the remaining targets are rescaled to sum to 1."
+    )
+_kept_targets = {p: v for p, v in phi_pool_targets.items() if p not in _missing}
+_kept_total = sum(_kept_targets.values())
+phi_new_comps = {}
+for _p, _target in _kept_targets.items():
+    _target = _target / _kept_total
+    _members = _active_pools[_p]
+    _pool_phi = _group_phi[_members].sum()
+    for _g in _members:
+        phi_new_comps[_g] = _target * _group_phi[_g] / _pool_phi
+# %%
+# Pie-chart view: one slice per pool rather than per group.
+phi_new_comps_plot = {p: v / _kept_total for p, v in _kept_targets.items()}
 
 
 # %%
@@ -204,16 +311,15 @@ fig, ax = plt.subplot_mosaic(
     figsize=(8, 6),
 )
 # Keep each category the same color across both pie charts. Chart "a" uses the
-# raw phi_components names while chart "b" renames scnd/_low to
-# streamflow_high/streamflow_low, so normalize both to a common key before
-# assigning colors. A single color map, keyed by that common category name and
-# built from the union of both charts' categories, is then indexed per chart in
-# its own key order.
-_pie_rename = {"scnd": "streamflow_high", "_low": "streamflow_low"}
+# raw phi_components names (one per observation group) while chart "b" uses the
+# pools (streamflow_5day_high, streamflow_daily_low, ...), so normalize both to
+# the pool name before assigning colors. A single color map, keyed by that
+# common category name and built from the union of both charts' categories, is
+# then indexed per chart in its own key order.
 
 
 def _pie_cat(key):
-    return _pie_rename.get(key, key)
+    return phi_pool(key)
 
 
 _all_pie_cats = list(
@@ -239,6 +345,44 @@ ax["b"].pie(
     textprops={"fontsize": 12},
 )
 plt.savefig(pestpp_model_dir / f'postprocessing/reweighting_{config["subdomain"]}.pdf')
+
+# %% [markdown]
+# ### Re-weighted phi contributions as an interactive figure
+# The right-hand pie above (the target phi fractions), saved as an HTML file in
+# `pestpp_ies/` (`reweighting_target_phi_<subdomain>.html`), with the same
+# colors and each slice labelled with its group and share of the total phi.
+
+# %%
+import plotly.graph_objects as go
+from matplotlib.colors import to_hex
+
+_pie_html = pestpp_model_dir / f'reweighting_target_phi_{config["subdomain"]}.html'
+_pie_fig = go.Figure(
+    go.Pie(
+        labels=list(phi_new_comps_plot.keys()),
+        values=list(phi_new_comps_plot.values()),
+        marker=dict(
+            colors=[to_hex(_pie_colors[k]) for k in phi_new_comps_plot.keys()],
+            line=dict(color="white", width=1),
+        ),
+        textinfo="label+percent",
+        texttemplate="%{label}<br>%{percent:.0%}",
+        hovertemplate="%{label}<br>target share of phi: %{value:.2f} (%{percent:.1%})<extra></extra>",
+        sort=False,
+        direction="clockwise",
+        rotation=90,
+    )
+)
+_pie_fig.update_layout(
+    title=f'Target phi contributions after re-weighting, {config["subdomain"]}',
+    width=900,
+    height=800,
+    template="plotly_white",
+    legend=dict(title="observation group"),
+)
+_pie_fig.write_html(str(_pie_html), include_plotlyjs="cdn")
+print(f"wrote {_pie_html}")
+_pie_fig.show()
 
 # %%
 # #build phi factor df
@@ -349,16 +493,15 @@ group_cols = [c for c in phi_group.columns if c not in meta_cols]
 achieved_phi = last_row[group_cols].astype(float)
 total_phi = achieved_phi.sum()
 
-# Map the target-fraction keys (which use scnd/_low) onto the group names that
-# appear in the phi.group.csv (streamflow_high/streamflow_low), matching the
-# renaming used for the pie chart above.
-target_rename = {"scnd": "streamflow_high", "_low": "streamflow_low"}
-target_frac = {target_rename.get(k, k): v for k, v in phi_new_comps.items()}
-
+# phi.group.csv has one column per observation group, while the targets are set
+# per pool (streamflow_5day_high, streamflow_daily_low, ...). Sum the achieved
+# phi within each pool so the achieved and target fractions are comparable.
+target_frac = {p: v / _kept_total for p, v in _kept_targets.items()}
+achieved_by_pool = achieved_phi.groupby(achieved_phi.index.map(phi_pool)).sum()
 phi_balance = pd.DataFrame(
     {
-        "phi": achieved_phi,
-        "achieved_frac": achieved_phi / total_phi if total_phi > 0 else 0.0,
+        "phi": achieved_by_pool,
+        "achieved_frac": achieved_by_pool / total_phi if total_phi > 0 else 0.0,
     }
 )
 phi_balance["target_frac"] = phi_balance.index.map(target_frac)
