@@ -19,7 +19,13 @@
 # At the maximum soil moisture index (`smidx_max`), the contributing area should
 # equal `carea_max`. Solving for `smidx_exp`:
 #
-# $$\text{smidx\_exp} = \left[\log_{10}\left(\frac{\text{carea\_max}}{\text{smidx\_coef}}\right)\right]^{1 / \text{smidx\_max}}$$
+# $$\text{smidx\_exp} = \frac{\log_{10}\left(\text{carea\_max} / \text{smidx\_coef}\right)}{\text{smidx\_max}}$$
+#
+# **Correction (December 2026).** This previously used the byHW power form
+# `log10(carea_max / smidx_coef) ** (1 / smidx_max)`, which is not the inverse of
+# PRMS-IV eq. 1-98. The divided form above is used instead, as in
+# `06_OHM_smidex_exp_param`. See `docs/design/specs/2026-12-20-smidx_exp-calculation-investigation.md`
+# in nhm-assist.
 #
 # ## Computing `smidx_max`
 #
@@ -89,7 +95,7 @@
 # 2. Compute `ppt_max` per HRU from the precipitation climate driver (prcp.nc)
 # 3. Compute `smidx_max = 1.1 * soil_moist_max + 0.5 * ppt_max`
 # 4. Constrain `smidx_coef`: where `smidx_coef >= carea_max`, set to `0.99 * carea_max`
-# 5. Compute `smidx_exp = log10(carea_max / smidx_coef) ^ (1 / smidx_max)`
+# 5. Compute `smidx_exp = log10(carea_max / smidx_coef) / smidx_max`
 # 6. Clip `smidx_exp` to [0.0, 1.0] (per Fortran code)
 # 7. Write `smidx_exp.csv` to created_hru_params
 #
@@ -236,12 +242,12 @@ print(f"smidx_coef constrained: {n_constrained} HRUs had smidx_coef >= carea_max
 # ## Step 5: Compute smidx_exp
 #
 # ```
-# smidx_exp = log10(carea_max / smidx_coef) ^ (1 / smidx_max)
+# smidx_exp = log10(carea_max / smidx_coef) / smidx_max
 # ```
 
 # %%
 ratio = carea_max / smidx_coef
-smidx_exp = np.log10(ratio) ** (1.0 / smidx_max)
+smidx_exp = np.log10(ratio) / smidx_max
 
 print(f"smidx_exp computed for {len(smidx_exp)} HRUs (before clipping)")
 print(f"  Range: {np.nanmin(smidx_exp):.6f} - {np.nanmax(smidx_exp):.6f}")
