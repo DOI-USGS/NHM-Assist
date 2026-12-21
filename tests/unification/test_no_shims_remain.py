@@ -43,6 +43,7 @@ RETIRED_MODULES = [
 KEPT_NHF_MODULES = [
     "make_pws_params.py",
     "nhm_config.py",
+    "param_csv.py",  # per-parameter CSV reader for the gf_params_parse workflows (2026-12)
     "rebuild_hrrr_cache.py",
     "run_hrrr_download.py",
     "run_hrrr_download_s3.py",

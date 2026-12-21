@@ -65,6 +65,7 @@ from pyPRMS import ParamDb
 from pyPRMS import ControlFile
 from pyPRMS.constants import NEW_PTYPE_TO_DTYPE
 from pyPRMS.Exceptions_custom import ParameterNotValidError
+from assist.nhf.param_csv import read_param_csv
 
 # from rich.console import Console
 # from rich.progress import track
@@ -295,12 +296,9 @@ for cfile in gf_files:
         continue
 
     try:
-        cdtype = NEW_PTYPE_TO_DTYPE[parent_pdb.get(cname).meta["datatype"]]
-        tmp_data = (
-            pd.read_csv(cfile, skiprows=0, usecols=[1], dtype={1: cdtype})
-            .squeeze("columns")
-            .to_numpy()
-        )
+        # Reads long (id, value) and wide (id + 12 months) files; raises on anything
+        # else (see assist.nhf.param_csv and the 2026-12-20 monthly-parameter bug note).
+        tmp_data = read_param_csv(cfile, parent_pdb, cname)
         #### Added code to force a minimum hru area for very small hrus in the GFv2
         if cname == "hru_area":
             tmp_data[tmp_data < 0.0001] = 0.0001
@@ -1091,12 +1089,9 @@ for cfile in child_gf_files:
         continue
 
     try:
-        cdtype = NEW_PTYPE_TO_DTYPE[child_pdb.get(cname).meta["datatype"]]
-        tmp_data = (
-            pd.read_csv(cfile, skiprows=0, usecols=[1], dtype={1: cdtype})
-            .squeeze("columns")
-            .to_numpy()
-        )
+        # Reads long (id, value) and wide (id + 12 months) files; raises on anything
+        # else (see assist.nhf.param_csv and the 2026-12-20 monthly-parameter bug note).
+        tmp_data = read_param_csv(cfile, child_pdb, cname)
 
         try:
             child_pdb.get(cname).data = tmp_data
