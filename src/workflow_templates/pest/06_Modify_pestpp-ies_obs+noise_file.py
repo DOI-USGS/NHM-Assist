@@ -374,14 +374,17 @@ from assist.pest import basin_target_choices as btc
 _log_prefixes = tuple(btc.streamflow_log_offsets(pestpp_model_dir / "ancillary"))
 _is_log = (
     obs_meta["obgnme"].str.startswith(_log_prefixes).to_numpy()
-    if _log_prefixes else np.zeros(len(obs_meta), dtype=bool)
+    if _log_prefixes
+    else np.zeros(len(obs_meta), dtype=bool)
 )
 new_block = np.where(
     _is_log[None, :],
     base_values.values[None, :] + pert.values,
     base_values.values[None, :] * (1.0 + pert.values),
 )
-print(f"log-space (additive) noise for {int(_is_log.sum())} observations in {_log_prefixes or 'no'} groups")
+print(
+    f"log-space (additive) noise for {int(_is_log.sum())} observations in {_log_prefixes or 'no'} groups"
+)
 obs_noise_modified.loc[modifiable_rows, modifiable_cols] = new_block
 
 print("applied subgroup noise to modifiable rows/cols")
