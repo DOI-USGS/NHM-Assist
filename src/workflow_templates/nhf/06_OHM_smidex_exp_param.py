@@ -16,10 +16,23 @@
 #
 # $$\text{contributing\_area} = \text{smidx\_coef} \times 10^{\text{smidx\_exp} \times \text{soil\_moisture\_index}}$$
 #
-# At the maximum soil moisture index (`smidx_max`), the contributing area should
-# equal `carea_max`. Solving for `smidx_exp`:
+# (Markstrom and others, 2015, eq. 1-98). At the maximum soil moisture index
+# (`smidx_max`), the contributing area should equal `carea_max`. Solving for
+# `smidx_exp`:
 #
-# $$\text{smidx\_exp} = \left[\log_{10}\left(\frac{\text{carea\_max}}{\text{smidx\_coef}}\right)\right]^{1 / \text{smidx\_max}}$$
+# $$\text{smidx\_exp} = \frac{\log_{10}\left(\text{carea\_max} / \text{smidx\_coef}\right)}{\text{smidx\_max}}$$
+#
+# This gives `smidx_exp` its documented units of 1/inch, and typical values
+# fall inside the documented 0.1–0.5 range.
+#
+# **Correction (December 2026).** This workflow previously used
+# `smidx_exp = log10(carea_max / smidx_coef) ** (1 / smidx_max)`, the form in the
+# byHW `concatPARAM.f` below and in Regan and others (2018, TM 6-B9, eq. 1-1).
+# That form is not the inverse of eq. 1-98. With it, the contributing area
+# reaches `carea_max` at a soil moisture index far below `smidx_max`. The NHM
+# v1.1 parameter database starting values (`paramdb_v1.1_gridmet_CONUS-master`)
+# are consistent with the divided form and not with the power form. See
+# `docs/design/specs/2026-12-20-smidx_exp-calculation-investigation.md` in nhm-assist.
 #
 # ## Computing `smidx_max`
 #
@@ -38,6 +51,10 @@
 # (assuming we are using 10% range)"
 #
 # ## Original Fortran Implementation (byHW concatPARAM.f)
+#
+# This workflow follows this code except for the `Pnew` line, where it divides
+# by `smidx_max` instead of raising to the power `1/smidx_max` (see the
+# correction note above).
 #
 # ```fortran
 # c now calculate smidx_max=soil_moist_max+(0.5*ppt_max)
@@ -61,6 +78,8 @@
 # 3. `smidx_coef` is NOT halved in this version (unlike the byHRU version).
 # 4. `smidx_exp` is **clipped to a maximum of 1.0**.
 # 5. All distributed parameters are bounded by `Pmin`/`Pmax` arrays.
+# 6. `Pnew` is computed with the power form, which this workflow replaces with
+#    the divided form.
 #
 # ## Allowable Range (from pyPRMS metadata)
 #
@@ -72,7 +91,8 @@
 # | Units | 1.0/inch |
 #
 # Note: The Fortran code clips to 1.0, which is more restrictive than the
-# metadata maximum of 5.0. We follow the Fortran code here.
+# metadata maximum of 5.0. The clip is disabled here (Step 6). With the divided
+# form, values above 1.0 are rare, so the clip seldom matters.
 #
 # ## Parameters
 #
@@ -82,7 +102,7 @@
 # | `smidx_coef` | param_source_files | Surface runoff coefficient |
 # | `soil_moist_max` | param_source_files | Maximum soil moisture capacity (inches) |
 # | `ppt_max` | gridmet_climate_drivers/prcp.nc | Maximum daily precipitation per HRU (inches) |
-# | `smidx_exp` | **computed** | Derived exponent, clipped to [0.0, 1.0] |
+# | `smidx_exp` | **computed** | Derived exponent (1/inch), not clipped |
 #
 # ## Workflow Steps
 # 1. Read `carea_max`, `smidx_coef`, and `soil_moist_max` from param_source_files
@@ -92,14 +112,18 @@
 # 2. Compute `ppt_max` per HRU from the precipitation climate driver (prcp.nc)
 # 3. Compute `smidx_max = 1.1 * soil_moist_max + 0.5 * ppt_max`
 # 4. Constrain `smidx_coef`: where `smidx_coef >= carea_max`, set to `0.99 * carea_max`
-# 5. Compute `smidx_exp = log10(carea_max / smidx_coef) ^ (1 / smidx_max)`
-# 6. Clip `smidx_exp` to [0.0, 1.0] (per Fortran code)
+# 5. Compute `smidx_exp = log10(carea_max / smidx_coef) / smidx_max`
+# 6. Optionally clip `smidx_exp` to [0.0, 1.0] (byHW Fortran; disabled)
 # 7. Write `smidx_exp.csv` to created_hru_params
 #
 # ## References
 # - Markstrom, S.L., Regan, R.S., Hay, L.E., Viger, R.J., Webb, R.M.,
 #   Payn, R.A., & LaFontaine, J.H. (2015). PRMS-IV, the precipitation-runoff
 #   modeling system, version 4. U.S. Geological Survey Techniques and Methods, 6, B7.
+#   Eq. 1-98, p. 104.
+# - Regan, R.S., and others (2018). Description of the National Hydrologic Model
+#   for use with the Precipitation-Runoff Modeling System (PRMS). U.S. Geological
+#   Survey Techniques and Methods, 6, B9. Eqs. 1-1 and 1-2, p. 34.
 # - NHM v1.1 calibration code: `byHW/src/concatPARAM.f`
 #   (code.usgs.gov/wma/national-iwaas/nhm/nhm-software/nhm_v1x_calibration)
 
@@ -237,12 +261,17 @@ print(f"smidx_coef constrained: {n_constrained} HRUs had smidx_coef >= carea_max
 # ## Step 5: Compute smidx_exp
 #
 # ```
-# smidx_exp = log10(carea_max / smidx_coef) ^ (1 / smidx_max)
+# smidx_exp = log10(carea_max / smidx_coef) / smidx_max
 # ```
+#
+# This is eq. 1-98 of PRMS-IV solved for `smidx_exp` with the contributing area
+# equal to `carea_max` at `smidx_max`. It replaces the byHW power form
+# `log10(carea_max / smidx_coef) ** (1 / smidx_max)`; see the correction note at
+# the top of this notebook.
 
 # %%
 ratio = carea_max / smidx_coef
-smidx_exp = np.log10(ratio) ** (1.0 / smidx_max)
+smidx_exp = np.log10(ratio) / smidx_max
 
 print(f"smidx_exp computed for {len(smidx_exp)} HRUs (before clipping)")
 print(f"  Range: {np.nanmin(smidx_exp):.6f} - {np.nanmax(smidx_exp):.6f}")
@@ -412,7 +441,7 @@ import datetime as _dt
 
 param_sources = {
     "smidx_exp": (
-        "derived: log10(carea_max / smidx_coef) ** (1 / smidx_max), where "
+        "derived: log10(carea_max / smidx_coef) / smidx_max, where "
         "smidx_max = 1.1*soil_moist_max + 0.5*ppt_max; inputs carea_max.csv, "
         "smidx_coef.csv, soil_moist_max.csv from "
         f"{param_source_dir}, and prcp.nc from {climate_dir}"
