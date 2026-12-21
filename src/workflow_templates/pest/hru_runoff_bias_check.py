@@ -96,6 +96,7 @@ from assist.workspace.bridge import (
 from assist.workspace.service import get_active_model_root
 from assist.common.assist_utilities import load_subdomain_config
 from assist.pest import runoff_bias_check as rbc
+from assist.pest import runoff_bias_local as rbl
 
 root_dir = resolve_workflow_root(cwd=os.getcwd())
 project_context = resolve_project_notebook_context(cwd=os.getcwd(), env=os.environ)
@@ -142,7 +143,20 @@ config = load_subdomain_config(config_root)
 #
 # | Setting | Default | Meaning |
 # |---|---|---|
-# | `APPLY_BIAS_CORRECTION` | `False` | `True` writes `adj_mean`, `adj_lower` and `adj_upper` into `hru_streamflow_monthly.nc`, using the monthly factors from the calibration gages. `False` removes any existing `adj_*` variables. Re-run `01_Prepare_observations_gfv2` afterwards. |
+# | `APPLY_BIAS_CORRECTION` | `False` | `True` writes `adj_mean`, `adj_lower` and `adj_upper` into `hru_streamflow_monthly.nc`, using the factors of `CORRECTION_METHOD`. `False` removes any existing `adj_*` variables. Re-run `01_Prepare_observations_gfv2` afterwards. |
+# | `CORRECTION_METHOD` | `"local"` | `"local"`: a factor per HRU and calendar month, from the incremental basin the HRU is in, or from the most similar basin for HRUs outside every usable incremental basin (section "Local factors by incremental basin"). `"basin_wide"`: one factor per calendar month for every HRU, from the calibration gages (section "Suggested correction factor"). |
+#
+# **Local factors** (section "Local factors by incremental basin"; every gage with
+# observations except the excluded-gage list, over the comparison period):
+#
+# | Setting | Default | Meaning |
+# |---|---|---|
+# | `LOCAL_CAL_GAGES_ONLY` | `True` | `True`: incremental basins are defined by the calibration gages only (`ohm_cal == "yes"`, or `CAL_GAGES`); the area of any other gage is part of the incremental basin of the calibration gage below it. `False`: every gage with observations is used. The excluded-gage list applies either way. |
+# | `LOCAL_MIN_MONTHS` | `12` | An incremental basin needs at least this many compared months to be usable. |
+# | `LOCAL_MIN_YEARS_PER_MONTH` | `3` | A calendar month gets its own factor in a basin only with at least this many years of that month; otherwise it uses the basin's annual factor. |
+# | `DONOR_WEIGHTS` | all `1.0` | Weight of each similarity term when an ungaged HRU picks a donor basin. `0` drops a term. Terms: `elevation`, `precipitation` (mean annual), `peak_swe` (mean annual peak), `land_cover` (`cov_type`), `aspect`, `distance`, `geology_1`, `geology_2`. |
+# | `GEOLOGY_FIELDS` | `GENERALIZE`, `MAJOR1` | SGMC fields used as first-order (`geology_1`, generalized lithology) and second-order (`geology_2`, dominant lithology) geology. |
+# | `REFRESH_GEOLOGY` | `False` | `True` downloads the SGMC polygons again instead of using the cached `sgmc_geology.gpkg`. |
 
 # %%
 RUNOFF_FACTOR = 1.0
@@ -163,6 +177,23 @@ CURRENT_FACTOR = 1.83
 MIN_LOO_IMPROVEMENT = 0.10
 
 APPLY_BIAS_CORRECTION = True
+CORRECTION_METHOD = "local"   # "local" or "basin_wide"
+
+LOCAL_CAL_GAGES_ONLY = True   # False = every gage with observations
+LOCAL_MIN_MONTHS = 12
+LOCAL_MIN_YEARS_PER_MONTH = 3
+DONOR_WEIGHTS = {
+    "elevation": 1.0,
+    "precipitation": 1.0,
+    "peak_swe": 1.0,
+    "land_cover": 1.0,
+    "aspect": 1.0,
+    "distance": 1.0,
+    "geology_1": 1.0,
+    "geology_2": 1.0,
+}
+GEOLOGY_FIELDS = {"geology_1": "GENERALIZE", "geology_2": "MAJOR1"}
+REFRESH_GEOLOGY = False
 
 # %% [markdown]
 # ## Load gage observations, HRU runoff targets and stream network
@@ -358,6 +389,12 @@ settings = rbc.settings_summary(
     CURRENT_FACTOR=CURRENT_FACTOR,
     MIN_LOO_IMPROVEMENT=MIN_LOO_IMPROVEMENT,
     APPLY_BIAS_CORRECTION=APPLY_BIAS_CORRECTION,
+    CORRECTION_METHOD=CORRECTION_METHOD,
+    LOCAL_CAL_GAGES_ONLY=LOCAL_CAL_GAGES_ONLY,
+    LOCAL_MIN_MONTHS=LOCAL_MIN_MONTHS,
+    LOCAL_MIN_YEARS_PER_MONTH=LOCAL_MIN_YEARS_PER_MONTH,
+    DONOR_WEIGHTS=DONOR_WEIGHTS,
+    GEOLOGY_FIELDS=GEOLOGY_FIELDS,
     n_gages_with_obs=len(gages_with_obs),
     n_gages_compared=comp["poi_gage_id"].nunique(),
     n_compared_months=len(comp),
@@ -670,18 +707,320 @@ for n in _notes:
 suggest.round(3)
 
 # %% [markdown]
+# ## Local factors by incremental basin
+# The basin-wide factor above fixes the basin's monthly volume, but the bias
+# differs between sub-basins. In SandyRiver, the basin-wide correction left the
+# July-August targets at 3-4 times the gage flow at Blazed Alder Creek
+# (14138800), while other gages were close. This section fits factors locally
+# instead. `CORRECTION_METHOD = "local"` applies them.
+#
+# **Method** (`assist.pest.runoff_bias_local`)
+# 1. **Incremental basins.** Each gage used (the calibration gages with
+#    `LOCAL_CAL_GAGES_ONLY = True`, the default, or every gage with observations
+#    with `False`; the excluded-gage list applies either way) gets the HRUs
+#    upstream of it, minus the HRUs upstream of any other gage used above it. Its incremental flow is its flow minus the
+#    flow of the gages immediately upstream, in months where all of them have
+#    data. Each HRU is in at most one incremental basin.
+# 2. **Factors.** For each calendar month, total incremental flow / total
+#    incremental HRU target. A month with fewer than `LOCAL_MIN_YEARS_PER_MONTH`
+#    years, or a non-positive total, uses the basin's annual factor. A basin with
+#    fewer than `LOCAL_MIN_MONTHS` months, or a non-positive annual total, is not
+#    usable. No cap is applied.
+# 3. **Donors.** An HRU outside every usable incremental basin takes the factors
+#    of the most similar usable basin: a weighted mean (`DONOR_WEIGHTS`) of
+#    differences in mean elevation, mean annual precipitation, mean annual peak
+#    SWE, land cover, aspect, distance, and first- and second-order SGMC geology,
+#    each scaled to about 0-1.
+#
+# **Check the gages.** Incremental flow is a difference of gage records, so a
+# diversion, a reservoir or a misplaced gage shows up as a factor far from 1, or
+# as a basin that is not usable. Basins with an annual factor outside 0.5-2 or a
+# monthly factor above 4 are listed below for review. A gage whose flow is not
+# the natural flow of its basin belongs on the excluded-gage list. For example,
+# the Bull Run diversion to Portland (14139920) is a conduit, not a stream.
+
+# %%
+local_dir = config["model_dir"] / "pestpp_ies" / "runoff_bias_check"
+local_dir.mkdir(parents=True, exist_ok=True)
+local_runoff = compare_ds[RUNOFF_VARIABLE]
+# cal_ids (ohm_cal == "yes", or CAL_GAGES) comes from the calibration-gage section above.
+if LOCAL_CAL_GAGES_ONLY:
+    _cal_set = {str(g).strip() for g in cal_ids}
+    local_gages = [g for g in gages_with_obs if g in _cal_set]
+    _not_cal = [g for g in gages_with_obs if g not in _cal_set]
+    con.print(
+        f"LOCAL_CAL_GAGES_ONLY = True: {len(local_gages)} calibration gages used "
+        f"({', '.join(local_gages)}). Not used (not calibration gages): {', '.join(_not_cal) or 'none'}."
+    )
+else:
+    local_gages = list(gages_with_obs)
+    con.print(f"LOCAL_CAL_GAGES_ONLY = False: all {len(local_gages)} gages with observations used.")
+local_sets, _local_missing = rbl.gage_hru_sets(local_gages, params)
+local_basins = rbl.incremental_basins(local_sets, priority=gage_monthly.notna().sum().to_dict())
+local_comp = rbl.incremental_comparison(gage_monthly, local_runoff, local_basins)
+local_fac = rbl.local_factors(local_comp, LOCAL_MIN_MONTHS, LOCAL_MIN_YEARS_PER_MONTH)
+
+local_table = local_basins[["n_hru", "n_incremental", "upstream", "status"]].rename(
+    columns={"status": "basin_status"}
+).join(local_fac[["n_months", "annual_factor"] + rbl.MONTHS + ["usable", "status"]], how="left")
+local_table["upstream"] = local_table["upstream"].map(", ".join)
+local_table["usable"] = local_table["usable"].fillna(False).astype(bool)
+local_table["status"] = local_table["status"].fillna("no compared month")
+local_usable = list(local_fac.index[local_fac["usable"]])
+if _local_missing:
+    con.print(f"Not in the parameter file (left out): {', '.join(_local_missing)}")
+con.print(f"{len(local_usable)} of {len(local_table)} incremental basins are usable.")
+_review = local_fac.loc[local_usable]
+_review = _review[(_review["annual_factor"] > 2) | (_review["annual_factor"] < 0.5)
+                  | (_review[rbl.MONTHS].astype(float).max(axis=1) > 4)]
+if len(_review):
+    con.print(
+        "[bold yellow]Review these basins (annual factor outside 0.5-2 or a monthly factor "
+        f"above 4): {', '.join(_review.index)}.[/bold yellow] If a gage's flow is not the "
+        f"natural flow of its basin, add it to {rbc.EXCLUDED_GAGES_FILENAME} and re-run."
+    )
+local_table.round(2)
+
+# %% [markdown]
+# ### HRU characteristics for choosing donors
+# Elevation, aspect and land cover (`cov_type`) come from the parameter file,
+# mean annual precipitation from `prcp.nc` (full water years), mean annual peak
+# SWE from the SWE targets (`SWE.nc`), and HRU centroids from
+# `GIS/model_layers.gpkg`. Geology is the area share of each SGMC class in each
+# HRU, from the same SGMC service as the hydrofabric maps, cached in
+# `runoff_bias_check/sgmc_geology.gpkg`. If the service cannot be reached, the
+# geology terms are dropped and the other terms are used.
+
+# %%
+import geopandas as gpd
+from assist.common.map_template import make_geo_map
+
+_nid = np.asarray(params["nhm_id"]).astype(int)
+hru_area_s = pd.Series(np.asarray(params["hru_area"], float), index=_nid)
+hru_gdf = gpd.read_file(config["model_dir"] / "GIS" / "model_layers.gpkg", layer="nhru")[["nhm_id", "geometry"]]
+hru_gdf["nhm_id"] = hru_gdf["nhm_id"].astype(int)
+hru_gdf = hru_gdf.set_index("nhm_id").loc[_nid].reset_index()
+_hru_proj = hru_gdf.to_crs(5070)  # equal-area, meters
+_cent = _hru_proj.geometry.centroid
+
+with xr.open_dataset(config["model_dir"] / "prcp.nc") as _p:
+    _pr = _p["prcp"].values
+    _pt = pd.DatetimeIndex(_p["time"].values)
+if _pr.shape[1] != len(_nid):
+    raise ValueError(f"prcp.nc has {_pr.shape[1]} HRUs, the parameter file {len(_nid)}.")
+_wy = _pt.year + (_pt.month >= 10)
+_full_wy = [y for y in np.unique(_wy) if (_wy == y).sum() >= 365]
+_swe = xr.open_dataset(obsdir / "SWE.nc")["ensemble_mean"].to_pandas()
+_swe_wy = _swe.index.year + (_swe.index.month >= 10)
+
+hru_char = pd.DataFrame(
+    {
+        "elevation": np.asarray(params["hru_elev"], float),
+        "precipitation": np.stack([_pr[_wy == y].sum(axis=0) for y in _full_wy]).mean(axis=0),
+        "peak_swe": _swe.groupby(_swe_wy).max().mean().reindex(_nid).fillna(0.0).to_numpy(),
+        "aspect": np.asarray(params["hru_aspect"], float),
+        "x_km": _cent.x.to_numpy() / 1000.0,
+        "y_km": _cent.y.to_numpy() / 1000.0,
+    },
+    index=_nid,
+)
+hru_cats = {"land_cover": rbl.class_fractions(pd.Series(np.asarray(params["cov_type"]).astype(int), index=_nid))}
+
+_geo_path = local_dir / "sgmc_geology.gpkg"
+_donor_weights = dict(DONOR_WEIGHTS)
+try:
+    if REFRESH_GEOLOGY or not _geo_path.exists():
+        sgmc_gdf, _, _ = make_geo_map(hru_gdf.to_crs(4326))
+        sgmc_gdf.to_file(_geo_path)
+    else:
+        sgmc_gdf = gpd.read_file(_geo_path)
+    _geo_proj = sgmc_gdf.to_crs(5070)
+    for _term, _field in GEOLOGY_FIELDS.items():
+        hru_cats[_term] = rbl.overlay_class_fractions(_hru_proj, _geo_proj, _field).set_axis(_nid)
+    _no_geo = int((hru_cats["geology_1"].sum(axis=1) == 0).sum()) if "geology_1" in hru_cats else 0
+    con.print(f"SGMC geology: {len(sgmc_gdf)} polygons; {_no_geo} HRU(s) with no geology polygon.")
+except Exception as e:  # network or service failure: carry on without geology
+    con.print(f"[yellow]SGMC geology not available ({type(e).__name__}: {e}); geology terms dropped.[/yellow]")
+    for _term in GEOLOGY_FIELDS:
+        _donor_weights[_term] = 0.0
+hru_char.round(2).describe()
+
+# %% [markdown]
+# ### Choose donors and build the per-HRU factors
+# Each HRU in a usable incremental basin uses that basin's factors. Each other
+# HRU uses its donor's. The table lists every ungaged HRU with its donor, the
+# runner-up, and each similarity term for the chosen donor (0 = identical).
+
+# %%
+if not local_usable:
+    raise ValueError(
+        "No usable incremental basin. Use CORRECTION_METHOD = 'basin_wide'."
+    )
+_members = {g: sorted(local_basins.at[g, "incremental"]) for g in local_usable}
+basin_char, basin_cats = rbl.basin_characteristics(
+    hru_char, hru_cats, _members, hru_area_s
+)
+donor_terms = rbl.dissimilarity_terms(
+    hru_char, hru_cats, basin_char, basin_cats, rbl.similarity_scales(hru_char)
+)
+donor_dissim = rbl.combined_dissimilarity(donor_terms, _donor_weights)
+_gaged = set().union(*(set(v) for v in _members.values()))
+_ungaged = [h for h in _nid if h not in _gaged]
+donors = (
+    rbl.choose_donors(donor_dissim, _ungaged, local_usable, donor_terms)
+    if _ungaged
+    else pd.DataFrame(columns=["donor"])
+)
+hru_factors = rbl.hru_factor_table(_nid, local_basins, local_fac, donors)
+_area_ungaged = hru_area_s.reindex(_ungaged).sum() / hru_area_s.sum()
+con.print(
+    f"{len(_gaged)} HRUs use their own incremental basin; {len(_ungaged)} HRUs "
+    f"({100 * _area_ungaged:.0f}% of the area) use a donor."
+)
+if len(donors):
+    print(donors["donor"].value_counts().rename("ungaged HRUs").to_string())
+donors.round(3)
+
+# %% [markdown]
+# ### Leave-one-basin-out check of the donors
+# Each usable basin is treated as ungaged in turn: its HRUs get donors from the
+# other basins, and the donor factors are scored on its incremental flow. This is
+# the test of how well the donor method works for HRUs that really are ungaged.
+# Methods: `raw` (no correction), `own` (the basin's own factors, in sample, the
+# best a donor can do), `median_of_others` (the median monthly factor of the
+# other basins, one value for every HRU), `donor` (each HRU's most similar other
+# basin) and `nearest` (each HRU's nearest other basin). Lower `nrmse` is better.
+
+# %%
+local_loo, local_loo_summary = rbl.leave_one_basin_out(
+    local_comp,
+    local_runoff,
+    local_basins,
+    local_fac,
+    donor_dissim,
+    distance=donor_terms.get("distance"),
+)
+if local_loo.empty:
+    con.print(
+        "[yellow]Fewer than two usable basins: no leave-one-basin-out check.[/yellow]"
+    )
+else:
+    print(local_loo_summary.round(3).to_string())
+    print()
+    print(
+        local_loo.pivot(index="poi_gage_id", columns="method", values="nrmse")
+        .round(2)
+        .to_string()
+    )
+
+# %% [markdown]
+# ### Percent bias at every gage: basin-wide against local factors
+# Cumulative (whole upstream area) target against gage flow, by calendar month,
+# after each correction. With local factors, gages whose incremental basins are
+# all usable should be near 0 in every month.
+
+# %%
+_local_adj = local_runoff * rbl.factor_array(hru_factors, local_runoff)
+_local_sum, _ = rbc.hru_sum_by_gage(
+    _local_adj, gages_with_obs, params, MIN_HRU_COVERAGE
+)
+_comp_local = rbc.build_comparison(gage_monthly, _local_sum, 1.0)
+pbias_local = rbc.monthly_pbias_after(_comp_local, 1.0)
+pbias_basin_wide = rbc.monthly_pbias_after(comp_raw, tab["factor_monthly"])
+for _name, _pb in (("basin-wide", pbias_basin_wide), ("local", pbias_local)):
+    _pb = _pb.copy()
+    _pb.columns = rbc.MONTH_LABELS
+    print(f"\nPercent bias after the {_name} factors:")
+    print(_pb.round(0).to_string())
+
+# %% [markdown]
+# ### Map of where each HRU's factors come from
+# Saved as `runoff_bias_check/local_factor_map.html`. Colour = the gage whose
+# factors the HRU uses; the tooltip shows whether it is gaged or a donor HRU.
+
+# %%
+import folium
+import matplotlib.colors as mcolors
+import matplotlib.pyplot as plt
+
+_map_gdf = hru_gdf.to_crs(4326).merge(
+    hru_factors[["source", "factor_gage", "annual_factor", 7]].rename(
+        columns={7: "july_factor"}
+    ),
+    left_on="nhm_id",
+    right_index=True,
+)
+_map_gdf["donor_score"] = (
+    _map_gdf["nhm_id"].map(donors["score"]) if len(donors) else np.nan
+)
+_gcols = {
+    g: mcolors.to_hex(plt.get_cmap("tab20")(i % 20))
+    for i, g in enumerate(sorted(_map_gdf["factor_gage"].unique()))
+}
+_b = _map_gdf.total_bounds
+_fmap = folium.Map(
+    location=[(_b[1] + _b[3]) / 2, (_b[0] + _b[2]) / 2],
+    zoom_start=10,
+    tiles="OpenStreetMap",
+)
+folium.GeoJson(
+    _map_gdf[
+        [
+            "nhm_id",
+            "source",
+            "factor_gage",
+            "annual_factor",
+            "july_factor",
+            "donor_score",
+            "geometry",
+        ]
+    ]
+    .round(3)
+    .to_json(),
+    style_function=lambda f: {
+        "fillColor": _gcols[f["properties"]["factor_gage"]],
+        "color": "black" if f["properties"]["source"] == "gaged" else "white",
+        "weight": 1.5 if f["properties"]["source"] == "gaged" else 0.5,
+        "fillOpacity": 0.75 if f["properties"]["source"] == "gaged" else 0.45,
+    },
+    tooltip=folium.GeoJsonTooltip(
+        fields=[
+            "nhm_id",
+            "source",
+            "factor_gage",
+            "annual_factor",
+            "july_factor",
+            "donor_score",
+        ],
+        aliases=[
+            "HRU",
+            "source",
+            "factors from gage",
+            "annual factor",
+            "July factor",
+            "donor score",
+        ],
+    ),
+).add_to(_fmap)
+_fmap.save(str(local_dir / "local_factor_map.html"))
+print("wrote", local_dir / "local_factor_map.html")
+_fmap
+
+# %% [markdown]
 # ### Apply the monthly factors to the runoff targets (optional)
 # With `APPLY_BIAS_CORRECTION = True` this writes three variables into
 # `hru_streamflow_monthly.nc`, next to the originals:
 #
 # | New variable | Computed from |
 # |---|---|
-# | `adj_mean` | `ensemble_mean` x monthly factor |
-# | `adj_lower` | `lower_bound` x monthly factor |
-# | `adj_upper` | `upper_bound` x monthly factor |
+# | `adj_mean` | `ensemble_mean` x factor |
+# | `adj_lower` | `lower_bound` x factor |
+# | `adj_upper` | `upper_bound` x factor |
 #
-# The factor for each time step is `factor_monthly` for its calendar month (months
-# without a reliable factor use the single factor). The raw variables are never
+# With `CORRECTION_METHOD = "local"` the factor is the HRU's factor for the
+# calendar month, from the table written to `runoff_bias_check/local_hru_factors.csv`.
+# With `"basin_wide"` it is `factor_monthly` for the calendar month, the same for
+# every HRU (months without a reliable factor use the single factor). The raw variables are never
 # changed, so re-running this cell does not apply the correction twice. `ensemble_std`
 # is not adjusted. With the flag `False`, any existing `adj_*` variables are removed so
 # `01_Prepare_observations_gfv2` cannot pick up a stale correction.
@@ -704,25 +1043,44 @@ _out = _out.drop_vars(_stale)
 _changed = bool(_stale)
 
 if APPLY_BIAS_CORRECTION:
-    _months = _out["time"].dt.month.values
-    _factor = xr.DataArray(
-        tab["factor_monthly"].loc[_months].to_numpy(),
-        coords={"time": _out["time"]},
-        dims="time",
-    )
-    _factors_jan_dec = tab["factor_monthly"].loc[range(1, 13)].to_numpy(dtype=float)
     _stamp = pd.Timestamp.now().isoformat(timespec="seconds")
+    if CORRECTION_METHOD == "local":
+        _factor = rbl.factor_array(hru_factors, _out["ensemble_mean"])
+        _method_attrs = {
+            "bias_correction": "multiplicative, per HRU and calendar month (incremental basins, donors for ungaged HRUs)",
+            "bias_factor_table": str(local_dir / "local_hru_factors.csv"),
+            "bias_factor_source": (
+                f"hru_runoff_bias_check local factors: {len(local_usable)} usable incremental basins "
+                f"({', '.join(local_usable)}); donor weights {_donor_weights}"
+            ),
+        }
+    elif CORRECTION_METHOD == "basin_wide":
+        _months = _out["time"].dt.month.values
+        _factor = xr.DataArray(
+            tab["factor_monthly"].loc[_months].to_numpy(),
+            coords={"time": _out["time"]},
+            dims="time",
+        )
+        _method_attrs = {
+            "bias_correction": "multiplicative, by calendar month",
+            "bias_factors_jan_to_dec": tab["factor_monthly"]
+            .loc[range(1, 13)]
+            .to_numpy(dtype=float),
+            "bias_factor_source": "hru_runoff_bias_check (calibration gages)",
+        }
+    else:
+        raise ValueError("CORRECTION_METHOD must be 'local' or 'basin_wide'.")
     for _new, _old in _adj_sources.items():
         if _old not in _out:
-            con.print(f"[yellow]{_old} is not in the file; {_new} was not written.[/yellow]")
+            con.print(
+                f"[yellow]{_old} is not in the file; {_new} was not written.[/yellow]"
+            )
             continue
         _out[_new] = (_out[_old] * _factor).astype(_out[_old].dtype)
         _out[_new].attrs = {
             **_out[_old].attrs,
-            "long_name": f"{_old} multiplied by the monthly runoff bias factor",
-            "bias_correction": "multiplicative, by calendar month",
-            "bias_factors_jan_to_dec": _factors_jan_dec,
-            "bias_factor_source": "hru_runoff_bias_check (calibration gages)",
+            "long_name": f"{_old} multiplied by the runoff bias factor ({CORRECTION_METHOD})",
+            **_method_attrs,
             "bias_factor_period": f"{COMPARISON_PERIOD}: {period_note}",
             "bias_factor_members": ",".join(runoff_choice.members),
             "bias_factor_created": _stamp,
@@ -732,7 +1090,11 @@ if APPLY_BIAS_CORRECTION:
 else:
     con.print(
         "APPLY_BIAS_CORRECTION is False. "
-        + (f"Removed {_stale} from {_runoff_path.name}." if _stale else "No change to the runoff file.")
+        + (
+            f"Removed {_stale} from {_runoff_path.name}."
+            if _stale
+            else "No change to the runoff file."
+        )
     )
 
 if _changed:
@@ -776,6 +1138,10 @@ if _changed:
 #   `01_Prepare_observations_gfv2` the `adj_mean` values replace `ensemble_mean` as the
 #   observation values; the standard deviation written to `allobs_std.dat` is left
 #   unadjusted, so the relative weights of the runoff observations change with it.
+# - **Local factors depend on every gage's record being natural flow.** An incremental
+#   flow is a difference of gage records, so one regulated, diverted or misplaced gage
+#   distorts its own basin and the basin below it. Review the flagged basins, and check
+#   the leave-one-basin-out table before relying on the donor factors.
 # - **Re-run this check** after changing the calibration gage list, the gage record, or
 #   the target source, since all three change the factor.
 
@@ -793,9 +1159,25 @@ coverage.to_csv(out_dir / "gage_hru_coverage.csv", index=False)
 settings.to_csv(out_dir / "settings.csv", index=False)
 suggest.to_csv(out_dir / "suggested_correction_factors.csv", index_label="month")
 gage_tbl.to_csv(out_dir / "calibration_gage_factors.csv", index_label="poi_gage_id")
-monthly.to_csv(out_dir / "calibration_gage_factors_by_month.csv", index_label="poi_gage_id")
+monthly.to_csv(
+    out_dir / "calibration_gage_factors_by_month.csv", index_label="poi_gage_id"
+)
 cal_report.to_csv(out_dir / "calibration_gage_report.csv", index=False)
-excluded[excluded["poi_gage_id"].isin(_dropped)].to_csv(out_dir / "excluded_gages.csv", index=False)
+excluded[excluded["poi_gage_id"].isin(_dropped)].to_csv(
+    out_dir / "excluded_gages.csv", index=False
+)
 if not loo_gage.empty:
     loo_gage.to_csv(out_dir / "leave_one_gage_out.csv", index=False)
+# Local factors
+local_table.to_csv(out_dir / "local_incremental_basins.csv", index_label="poi_gage_id")
+local_comp.to_csv(out_dir / "local_incremental_comparison.csv", index=False)
+hru_factors.to_csv(out_dir / "local_hru_factors.csv")
+donors.to_csv(out_dir / "local_donors.csv")
+hru_char.to_csv(out_dir / "local_hru_characteristics.csv", index_label="nhm_id")
+basin_char.to_csv(
+    out_dir / "local_basin_characteristics.csv", index_label="poi_gage_id"
+)
+pbias_local.to_csv(out_dir / "local_pbias_by_gage_month.csv", index_label="poi_gage_id")
+if not local_loo.empty:
+    local_loo.to_csv(out_dir / "local_leave_one_basin_out.csv", index=False)
 print("wrote tables to", out_dir)
