@@ -136,6 +136,7 @@ if not (pestpp_model_dir / "postprocessing").exists():
 pst = pyemu.Pst(os.path.join(pestpp_model_dir, "prior_mc_loc.pst"))
 num_reals = pst.pestpp_options["ies_num_reals"]
 
+
 # %% [markdown]
 # # Re-Weight Observations Using Phi Factors
 #
@@ -171,26 +172,25 @@ num_reals = pst.pestpp_options["ies_num_reals"]
 
 # %% [markdown]
 # ## Targets in This Control File
-# The table lists every target (phi pool) that has observations in
-# `prior_mc_loc.pst`, with the observation groups it covers, how many
-# observations it has, how many of those carry weight, and its current share of
-# phi. Most targets are one observation group. The event-class streamflow groups
-# are pooled by family and flow class: `streamflow_5day_high`, `streamflow_5day_low`,
-# `streamflow_daily_high` and `streamflow_daily_low`.
+# The table lists every target that has observations in `prior_mc_loc.pst`,
+# with how many observations it has, how many of those carry weight, and its
+# current share of phi. Every target is one observation group, including each
+# event-class streamflow group (`streamflow_daily_large_ascnd`,
+# `streamflow_daily_low`, `streamflow_daily_ex_low`, and so on), so each group's
+# share of phi is set on its own.
+#
+# The event-class groups used to be pooled into `streamflow_<family>_high` and
+# `streamflow_<family>_low` targets, with each pool's share split among its
+# groups in proportion to their current phi. That kept the balance inside a pool
+# fixed (for example `low` against `ex_low`), so it could not be changed here.
 #
 # Use the first column as the key in `phi_pool_targets` below. A target this
 # project does not use, or one marked `usable = False` (no weighted
 # observations), can be commented out of the dictionary.
 
 # %%
-_STREAMFLOW_FAMILIES = ("streamflow_5day_", "streamflow_daily_")
-
-
 def phi_pool(group_name):
-    """Return the phi pool a group belongs to (the group itself unless event-class streamflow)."""
-    for fam in _STREAMFLOW_FAMILIES:
-        if group_name.startswith(fam):
-            return fam + ("low" if group_name.endswith("_low") else "high")
+    """Return the phi target a group belongs to: the group itself."""
     return group_name
 
 
@@ -240,37 +240,46 @@ if _unusable:
 # %%
 phi_pool_targets = {
     "actet_mon": 0.12,
-    "recharge_ann": 0.08,
-    "runoff_mon": 0.10,
+    "recharge_ann": 0.06,
+    "runoff_mon": 0.12,
     "swe_monthly": 0.12,
-    "soil_moist_ann": 0.07,
-    "soil_moist_mon": 0.07,
-    "streamflow_mon": 0.08,
-    "streamflow_mean_mon": 0.08,
-    # Event-class streamflow pools. The 5-day and daily streamflow observations
-    # each get their own high-flow and low-flow pool, so the four pools below are
-    # balanced independently. "high" pools every group that is not low flow
-    # (large/small/pulse, ascending/descending); "low" pools `*_low` and `*_ex_low`.
-    # Starting split: the former 5-day total (0.05 high, 0.15 low) is divided
-    # evenly between 5-day and daily so every other group keeps its old target.
-    # Change these four numbers to give daily more or less weight; all targets
-    # must still sum to 1.0.
-    # "streamflow_5day_high": 0.025,
-    # "streamflow_5day_low": 0.075,
-    "streamflow_daily_high": 0.065,
-    "streamflow_daily_low": 0.115,
+    "soil_moist_ann": 0.06,
+    "soil_moist_mon": 0.06,
+    "streamflow_mon": 0.12,
+    "streamflow_mean_mon": 0.001,
+    # Event-class streamflow groups, one target each. The daily values below
+    # reproduce the split of the former pooled targets in the SandyRiver run of
+    # 2026-12-19 (0.065 for all high-flow groups, 0.115 for `low` + `ex_low`,
+    # divided among the groups by their phi at the time). Change them to give a
+    # group more or less weight. The large and small groups have few
+    # observations, which is why their shares are small.
+    "streamflow_daily_large_ascnd": 0.001,
+    "streamflow_daily_large_dscnd": 0.001,
+    "streamflow_daily_small_ascnd": 0.001,
+    "streamflow_daily_small_dscnd": 0.001,
+    "streamflow_daily_pulse_ascnd": 0.057,
+    "streamflow_daily_pulse_dscnd": 0.057,
+    "streamflow_daily_low": 0.20,
+    "streamflow_daily_ex_low": 0.001,
+    # 5-day groups, when the 5-day family is in use (set their values first):
+    # "streamflow_5day_large_ascnd": ...,
+    # "streamflow_5day_large_dscnd": ...,
+    # "streamflow_5day_small_ascnd": ...,
+    # "streamflow_5day_small_dscnd": ...,
+    # "streamflow_5day_pulse_ascnd": ...,
+    # "streamflow_5day_pulse_dscnd": ...,
+    # "streamflow_5day_low": ...,
+    # "streamflow_5day_ex_low": ...,
 }
 
 # %% [markdown]
-# ### Expand the pools into observation-group names
+# ### Write the targets by full observation-group name
 # PEST++ matches each key in `phi_factors.csv` as a substring of the group names
-# and applies the target to the matched groups together. Bare `scnd` and `_low`
-# keys would now match the 5-day and daily groups alike, so the pools could not
-# be balanced separately. Every group is therefore listed by its full name.
-# Within a pool, each group gets a share of the pool target in proportion to its
-# current phi, which keeps the relative balance inside the pool unchanged.
-# The `phi_pool` helper and the `_active_pools` lookup come from the table cell
-# above.
+# and applies the target to the matched groups together. Bare keys such as
+# `scnd` or `_low` would match the 5-day and daily groups alike, so every group
+# is listed by its full name. Each target is one group, so each group gets its
+# own value from `phi_pool_targets`. The `phi_pool` helper and the
+# `_active_pools` lookup come from the table cell above.
 # %%
 _uncovered = [p for p, m in _active_pools.items() if m and p not in phi_pool_targets]
 if _uncovered:
@@ -280,7 +289,7 @@ if _uncovered:
         "zero their weights if that is not intended."
     )
 # A key whose target has no weighted observations in this control file (for
-# example the daily pools when daily streamflow is switched off) is dropped.
+# example the daily groups when daily streamflow is switched off) is dropped.
 _missing = [p for p in phi_pool_targets if not _active_pools.get(p)]
 if _missing:
     print(
@@ -297,7 +306,7 @@ for _p, _target in _kept_targets.items():
     for _g in _members:
         phi_new_comps[_g] = _target * _group_phi[_g] / _pool_phi
 # %%
-# Pie-chart view: one slice per pool rather than per group.
+# Pie-chart view: one slice per target.
 phi_new_comps_plot = {p: v / _kept_total for p, v in _kept_targets.items()}
 
 
@@ -310,12 +319,9 @@ fig, ax = plt.subplot_mosaic(
                             """,
     figsize=(8, 6),
 )
-# Keep each category the same color across both pie charts. Chart "a" uses the
-# raw phi_components names (one per observation group) while chart "b" uses the
-# pools (streamflow_5day_high, streamflow_daily_low, ...), so normalize both to
-# the pool name before assigning colors. A single color map, keyed by that
-# common category name and built from the union of both charts' categories, is
-# then indexed per chart in its own key order.
+# Keep each category the same color across both pie charts. Both charts are
+# keyed by observation group. A single color map, built from the union of both
+# charts' categories, is indexed per chart in its own key order.
 
 
 def _pie_cat(key):
@@ -493,9 +499,8 @@ group_cols = [c for c in phi_group.columns if c not in meta_cols]
 achieved_phi = last_row[group_cols].astype(float)
 total_phi = achieved_phi.sum()
 
-# phi.group.csv has one column per observation group, while the targets are set
-# per pool (streamflow_5day_high, streamflow_daily_low, ...). Sum the achieved
-# phi within each pool so the achieved and target fractions are comparable.
+# phi.group.csv has one column per observation group, and each target is one
+# group, so the achieved and target fractions compare directly.
 target_frac = {p: v / _kept_total for p, v in _kept_targets.items()}
 achieved_by_pool = achieved_phi.groupby(achieved_phi.index.map(phi_pool)).sum()
 phi_balance = pd.DataFrame(
