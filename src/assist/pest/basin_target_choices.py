@@ -30,13 +30,15 @@ and ``date`` are printed and written into the target file's attributes.
 ``streamflow_mon`` time series), each true or false. A family not listed is
 used. The mean-monthly streamflow observations are always kept.
 
-It also sets the scale the daily targets are compared on:
-``daily_transform`` is ``log10`` (the default) or ``none``, and
-``daily_log_offset`` (default 5, cfs) is the ``c`` in ``log10(Q + c)``. With
-``log10`` notebook 01 and the forward run write ``log10(Q + c)`` instead of
-``Q`` for every daily target, notebook 03 gives the daily groups a flat
-standard deviation and weight in log units, notebook 06 adds the noise in log
-space, and the evaluation converts back to cfs.
+It also sets the scale the flow targets are compared on, per family:
+``<prefix>_transform`` is ``log10`` (the default) or ``none``, and
+``<prefix>_log_offset`` is the ``c`` in ``log10(Q + c)`` (cfs). The prefixes are
+``daily`` (``streamflow_daily``, c = 5), ``monthly`` (``streamflow_mon`` and
+``streamflow_mean_mon`` together, c = 5) and ``runoff`` (the HRU ``runoff_mon``
+targets, c = 1). With ``log10`` notebook 01 and the forward run write
+``log10(Q + c)`` instead of ``Q``, notebook 03 gives the group a flat standard
+deviation and weight in log units, notebook 06 adds the noise in log space,
+and the evaluation converts back to cfs.
 
 .. code-block:: yaml
 
@@ -158,6 +160,16 @@ STREAMFLOW_FAMILY_PREFIX = {"daily": "streamflow_daily", "5day": "streamflow_5da
 DAILY_TRANSFORM_DEFAULT = "log10"
 DAILY_LOG_OFFSET_DEFAULT = 5.0
 TRANSFORMS = ("log10", "none")
+# Families that can be written as log10(Q + c):
+# key -> (YAML key prefix, default offset c in cfs, observation-name prefix).
+LOG_FAMILIES = {
+    "daily": ("daily", 5.0, "streamflow_daily"),
+    "monthly": ("monthly", 5.0, "streamflow_mon"),
+    "mean_monthly": ("monthly", 5.0, "streamflow_mean_mon"),
+    "runoff": ("runoff", 1.0, "runoff_mon"),
+}
+STREAMFLOW_FAMILY_PREFIX.update({k: v[2] for k, v in LOG_FAMILIES.items()})
+CONFIG_FAMILIES = tuple(dict.fromkeys(STREAMFLOW_FAMILIES + tuple(LOG_FAMILIES)))
 
 
 @dataclass
@@ -194,7 +206,7 @@ class StreamflowChoice:
         if off:
             txt += f"; left out: {', '.join(off)}"
         for fam, c in self.log_offsets.items():
-            if self.use.get(fam):
+            if self.use.get(fam, True):
                 txt += f"; {fam} compared on log10(Q + {c:g})"
         if self.reason:
             txt += f". Reason: {self.reason}"
@@ -216,13 +228,14 @@ def streamflow_choice(path, domain) -> StreamflowChoice:
         entry = (data.get(str(domain)) or {}).get("streamflow") or {}
     if not isinstance(entry, dict):
         raise ValueError(f"{path}: {domain}.streamflow must be a mapping of family to true/false.")
-    known = set(STREAMFLOW_FAMILIES) | {"reason", "date", "daily_transform", "daily_log_offset"}
+    known = set(STREAMFLOW_FAMILIES) | {"reason", "date"} | {
+        f"{p}_{k}" for p, _c, _o in LOG_FAMILIES.values() for k in ("transform", "log_offset")}
     unknown = sorted(str(k) for k in entry if str(k) not in known)
     if unknown:
         raise ValueError(
             f"{path}: {domain}.streamflow has unknown key(s) {unknown} "
-            f"(families: {list(STREAMFLOW_FAMILIES)}; also reason, date, "
-            f"daily_transform, daily_log_offset)."
+            f"(families: {list(STREAMFLOW_FAMILIES)}; also reason, date, and "
+            f"<daily|monthly|runoff>_transform / _log_offset)."
         )
     use = {}
     for fam in STREAMFLOW_FAMILIES:
@@ -232,19 +245,22 @@ def streamflow_choice(path, domain) -> StreamflowChoice:
                 f"{path}: {domain}.streamflow.{fam} must be true or false, got {val!r}."
             )
         use[fam] = val
-    transform = str(entry.get("daily_transform", DAILY_TRANSFORM_DEFAULT)).strip().lower()
-    if transform not in TRANSFORMS:
-        raise ValueError(
-            f"{path}: {domain}.streamflow.daily_transform must be one of {list(TRANSFORMS)}, "
-            f"got {entry.get('daily_transform')!r}."
-        )
-    offset = entry.get("daily_log_offset", DAILY_LOG_OFFSET_DEFAULT)
-    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or offset <= 0:
-        raise ValueError(
-            f"{path}: {domain}.streamflow.daily_log_offset must be a positive number "
-            f"(cfs), got {offset!r}."
-        )
-    log_offsets = {"daily": float(offset)} if transform == "log10" else {}
+    log_offsets = {}
+    for key, (prefix, default_off, _obs_prefix) in LOG_FAMILIES.items():
+        transform = str(entry.get(f"{prefix}_transform", DAILY_TRANSFORM_DEFAULT)).strip().lower()
+        if transform not in TRANSFORMS:
+            raise ValueError(
+                f"{path}: {domain}.streamflow.{prefix}_transform must be one of "
+                f"{list(TRANSFORMS)}, got {entry.get(f'{prefix}_transform')!r}."
+            )
+        offset = entry.get(f"{prefix}_log_offset", default_off)
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)) or offset <= 0:
+            raise ValueError(
+                f"{path}: {domain}.streamflow.{prefix}_log_offset must be a positive "
+                f"number (cfs), got {offset!r}."
+            )
+        if transform == "log10":
+            log_offsets[key] = float(offset)
     clean = lambda v: " ".join(str(v).split()) if v else ""  # noqa: E731
     return StreamflowChoice(
         domain=None if domain is None else str(domain),
@@ -264,12 +280,13 @@ def write_streamflow_obs_config(choice: StreamflowChoice, ancillary_dir) -> pl.P
     import pandas as pd
 
     out = pl.Path(ancillary_dir) / STREAMFLOW_CONFIG_FILENAME
+    # mean_monthly and runoff rows carry only the transform (use is always true)
     pd.DataFrame({
-        "family": list(STREAMFLOW_FAMILIES),
-        "use": ["true" if choice.use[f] else "false" for f in STREAMFLOW_FAMILIES],
+        "family": list(CONFIG_FAMILIES),
+        "use": ["true" if choice.use.get(f, True) else "false" for f in CONFIG_FAMILIES],
         "transform": ["log10" if choice.log_offset(f) is not None else "none"
-                      for f in STREAMFLOW_FAMILIES],
-        "offset": [choice.log_offset(f) or 0.0 for f in STREAMFLOW_FAMILIES],
+                      for f in CONFIG_FAMILIES],
+        "offset": [choice.log_offset(f) or 0.0 for f in CONFIG_FAMILIES],
     }).to_csv(out, index=False)
     return out
 

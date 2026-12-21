@@ -365,6 +365,16 @@ for path in all_nc_files:
 # less, while a given percent error still counts the same at every flow. The
 # offset of 5 cfs (the old weighting floor) keeps the lowest flows from
 # dominating. Set `daily_transform: none` to go back to cfs.
+#
+# **The monthly flow targets are on a log scale too**, for the same reason
+# (with relative weights their weights spanned 300 to 800 times):
+# `streamflow_mon` and `streamflow_mean_mon` as `log10(Q + 5)` (`monthly_transform`,
+# `monthly_log_offset`), and the HRU `runoff_mon` targets as `log10(Q + 1)`
+# (`runoff_transform`, `runoff_log_offset`; HRU runoff is small, median about
+# 6 cfs, so c = 5 would leave the low-flow months almost no weight). Notebook 03
+# gives each of these groups one flat standard deviation and weight in log10
+# units (`Observation_standard_deviation.csv`: 0.06, about +/-15%, for the
+# streamflow groups; 0.08, about +/-20%, for runoff_mon).
 # A family that is switched off is not written to `allobs.dat` here, and the
 # forward run leaves it out of `modelobs.dat`, so it does not reach the
 # instruction file, the control file or the ensemble files. The mean-monthly
@@ -390,6 +400,11 @@ USE_STREAMFLOW_5DAY = streamflow_choice.use["5day"]
 USE_STREAMFLOW_MONTHLY = streamflow_choice.use["monthly"]
 
 DAILY_LOG_OFFSET = streamflow_choice.log_offset("daily")  # None = daily in cfs
+MONTHLY_LOG_OFFSET = streamflow_choice.log_offset("monthly")  # streamflow_mon
+MEAN_MONTHLY_LOG_OFFSET = streamflow_choice.log_offset(
+    "mean_monthly"
+)  # streamflow_mean_mon
+RUNOFF_LOG_OFFSET = streamflow_choice.log_offset("runoff")  # HRU runoff_mon
 
 # Ship the choice (families used, and which are log-transformed) to the remote
 # forward run and to notebooks 03 and 06 (same ancillary pattern as
@@ -731,6 +746,15 @@ runoff_mon_std = cdat.ensemble_std
 
 varvals = np.ravel(runoff_mon, order="C")  # flattens the 2D array to a 1D array
 stdvals = np.ravel(runoff_mon_std, order="C")
+if RUNOFF_LOG_OFFSET is not None:
+    # same scale as the forward run writes the simulated runoff: log10(Q + c).
+    # allobs_std.dat keeps the cfs spread; notebook 03 uses a flat log-space SD.
+    varvals = np.where(
+        np.isfinite(varvals),
+        np.log10(np.clip(varvals, 0, None) + RUNOFF_LOG_OFFSET),
+        varvals,
+    )
+    con.print(f"runoff_mon written as log10(Q + {RUNOFF_LOG_OFFSET:g})")
 
 with open(pestpp_model_dir / "allobs.dat", encoding="utf-8", mode="a") as ofp:
     [ofp.write(f"{i}          {j}\n") for i, j in zip(inds, varvals, strict=True)]
@@ -1592,7 +1616,11 @@ else:
     con.print(
         f"Prior ensemble: {int(_stats['n_members'].iloc[0])} members from {FORCING_PRIOR_RUN}. "
         f"Daily targets: {len(forcing_flags)}"
-        + (f" ({_n_unmatched} not in the prior run, never flagged)" if _n_unmatched else "")
+        + (
+            f" ({_n_unmatched} not in the prior run, never flagged)"
+            if _n_unmatched
+            else ""
+        )
     )
     print("\nFlags by kind (percent of all daily targets)")
     display(_tables["by_kind"])
@@ -1603,8 +1631,9 @@ else:
     if len(_tables["tails"]):
         print("Event tails: number of events by tail length")
         display(_tables["tails"].to_frame())
-    _sel = (forcing_flags["kind"].isin(FORCING_EXCLUDE_KINDS)
-            & ~forcing_flags["obsnme"].isin(FORCING_KEEP))
+    _sel = forcing_flags["kind"].isin(FORCING_EXCLUDE_KINDS) & ~forcing_flags[
+        "obsnme"
+    ].isin(FORCING_KEEP)
     forcing_flags["excluded"] = bool(FORCING_EXCLUDE) & _sel
     forcing_excluded = forcing_flags.loc[forcing_flags["excluded"], ["gage", "date"]]
     if FORCING_EXCLUDE:
@@ -1615,14 +1644,31 @@ else:
             "weight 0 in notebook 03, and left out of the monthly and mean-monthly targets."
         )
     else:
-        con.print("[yellow]FORCING_EXCLUDE = False: flags reported only; nothing excluded.[/yellow]")
+        con.print(
+            "[yellow]FORCING_EXCLUDE = False: flags reported only; nothing excluded.[/yellow]"
+        )
 
 # Always rewrite the flags file, so a skipped test never leaves an earlier run's
 # exclusions in place for notebook 03 and the forward run.
-_cols = ["obsnme", "gage", "date", "group", "obs_cfs", "obs_rise", "sim_p05", "sim_p95",
-         "kind", "tail_of", "n_other_gages", "excluded"]
-(forcing_flags.loc[forcing_flags["kind"] != "", _cols] if forcing_flags is not None
- else pd.DataFrame(columns=_cols)).to_csv(_flags_csv, index=False)
+_cols = [
+    "obsnme",
+    "gage",
+    "date",
+    "group",
+    "obs_cfs",
+    "obs_rise",
+    "sim_p05",
+    "sim_p95",
+    "kind",
+    "tail_of",
+    "n_other_gages",
+    "excluded",
+]
+(
+    forcing_flags.loc[forcing_flags["kind"] != "", _cols]
+    if forcing_flags is not None
+    else pd.DataFrame(columns=_cols)
+).to_csv(_flags_csv, index=False)
 con.print(f"Wrote {_flags_csv}")
 
 # Daily series used for the monthly targets: the excluded gage-days removed.
@@ -1636,7 +1682,9 @@ cdat_for_monthly["discharge"] = cdat["discharge"].where(~_excl_mask)
 if forcing_flags is not None:
     _pg = FORCING_PLOT_GAGE or (
         forcing_flags[forcing_flags["kind"] != ""]["gage"].value_counts().idxmax()
-        if (forcing_flags["kind"] != "").any() else forcing_flags["gage"].iloc[0])
+        if (forcing_flags["kind"] != "").any()
+        else forcing_flags["gage"].iloc[0]
+    )
     ff.gage_figure(forcing_flags, _pg).show()
 
 # %% [markdown]
@@ -1691,9 +1739,11 @@ if len(forcing_excluded):
     _n_excl = _excl_mask.resample(time="ME").sum()
     _drop = (_n_excl > 0) & (_n_left < cdat_monthly["time"].dt.days_in_month / 2)
     cdat_monthly["discharge"] = cdat_monthly["discharge"].where(~_drop)
-    con.print(f"Monthly targets: {int(_drop.sum())} gage-months dropped (fewer than half "
-              f"their days left after the exclusion); "
-              f"{int(((_n_excl > 0) & ~_drop).sum())} computed without the excluded days.")
+    con.print(
+        f"Monthly targets: {int(_drop.sum())} gage-months dropped (fewer than half "
+        f"their days left after the exclusion); "
+        f"{int(((_n_excl > 0) & ~_drop).sum())} computed without the excluded days."
+    )
 cdat_monthly["year"] = _year_labels(cdat_monthly["time"], water_years)
 
 # %%
@@ -1803,7 +1853,11 @@ def write_streamflow_obs(family, ds, tdim, label, key, with_efc=False, log_offse
                 name = family
                 if with_efc:
                     name += f"_{codes['efc'][g, t]}_{codes['high_low'][g, t]}"
-                v = q[g, t] if log_offset is None else np.log10(max(q[g, t], 0.0) + log_offset)
+                v = (
+                    q[g, t]
+                    if log_offset is None
+                    else np.log10(max(q[g, t], 0.0) + log_offset)
+                )
                 ofp.write(f"{name}:{labels[t]}:{gage}          {v}\n")
                 rows.append((gage, keys[t]))
     pd.DataFrame(rows, columns=["poi_gage_id", "key"]).to_csv(
@@ -1812,7 +1866,11 @@ def write_streamflow_obs(family, ds, tdim, label, key, with_efc=False, log_offse
     print(
         f"{family}: wrote {len(rows)} observations, left out {int(no_data.sum())} "
         f"no-data values ({len(gages)} gages x {len(tvals)} {tdim} steps)"
-        + ("" if log_offset is None else f"; values written as log10(Q + {log_offset:g})")
+        + (
+            ""
+            if log_offset is None
+            else f"; values written as log10(Q + {log_offset:g})"
+        )
     )
 
 
@@ -1873,6 +1931,7 @@ if USE_STREAMFLOW_MONTHLY:
         "time",
         lambda t: f"{t.year}_{t.month}",
         _date_key,
+        log_offset=MONTHLY_LOG_OFFSET,
     )
 else:
     print(
@@ -1881,7 +1940,14 @@ else:
 
 # %%
 # Mean-monthly climatology (calibration years). Always written.
-write_streamflow_obs("streamflow_mean_mon", cdat_mean_monthly_cal, "month", str, str)
+write_streamflow_obs(
+    "streamflow_mean_mon",
+    cdat_mean_monthly_cal,
+    "month",
+    str,
+    str,
+    log_offset=MEAN_MONTHLY_LOG_OFFSET,
+)
 
 # %%
 # inds = [

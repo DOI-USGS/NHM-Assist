@@ -109,6 +109,15 @@ if not (pestpp_model_dir / "ancillary").exists():
     (pestpp_model_dir / "ancillary").mkdir()
 ancillary_dir = pestpp_model_dir / "ancillary"
 
+# Streamflow families written as log10(Q + c) by notebook 01 (shipped in
+# ancillary/streamflow_obs_config.csv). Used by the zero-flow check, the
+# standard deviations and the weights below.
+from assist.pest import basin_target_choices as btc
+
+SF_LOG_OFFSETS = btc.streamflow_log_offsets(ancillary_dir)
+SF_LOG_PREFIXES = tuple(SF_LOG_OFFSETS)
+print(f"streamflow families on log10(Q + c): {SF_LOG_OFFSETS or 'none'}")
+
 if not (pestpp_model_dir / "output").exists():
     (pestpp_model_dir / "output").mkdir()
 output_dir = pestpp_model_dir / "output"
@@ -594,15 +603,10 @@ obs_sdbnds = pd.read_csv(
 obs_sdbnds.set_index("obsgroup", inplace=True, drop=False)
 obs_sdbnds.rename(columns={"obsgroup": "obgnme"}, inplace=True)
 
-# Streamflow families written as log10(Q + c) by notebook 01 (shipped in
-# ancillary/streamflow_obs_config.csv). For those groups `noise_percent` and
-# `wt_percent` in Observation_standard_deviation.csv are standard deviations in
-# log10 units (0.06 = a factor of 1.15 on Q + c, about +/-15%), not fractions.
-from assist.pest import basin_target_choices as btc
-
-SF_LOG_OFFSETS = btc.streamflow_log_offsets(ancillary_dir)
-SF_LOG_PREFIXES = tuple(SF_LOG_OFFSETS)
-print(f"streamflow families on log10(Q + c): {SF_LOG_OFFSETS or 'none'}")
+# For the streamflow families written as log10(Q + c) (SF_LOG_OFFSETS, set in
+# the Workspace Setup), `noise_percent` and `wt_percent` in
+# Observation_standard_deviation.csv are standard deviations in log10 units
+# (0.06 = a factor of 1.15 on Q + c, about +/-15%), not fractions.
 obs_sdbnds
 
 # cleaning up: strip removes the extra spaces and /n etc
@@ -709,8 +713,9 @@ for cn, _ in obs.groupby("obgnme"):
 for cn, _ in obs.groupby("obgnme"):
     print(cn)
     mask_cn = obs.obgnme == cn
-    if "streamflow" in cn and SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES):
-        # Log-transformed streamflow: one SD in log10 units for the whole group
+    if SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES):
+        # Log-transformed flow (streamflow or HRU runoff): one SD in log10 units
+        # for the whole group
         obs.loc[mask_cn, "standard_deviation"] = obs_sdbnds.loc[cn, "noise_percent"]
     elif "streamflow" in cn:
         # Streamflow: fraction of the observation value, set per group in the csv
@@ -752,6 +757,9 @@ SD_FLOORS = {
     "swe_monthly": {"rel": 0.2, "abs": 0.01},
 }
 for cn, rule in SD_FLOORS.items():
+    if SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES):
+        print(f"SD floor: {cn} is on a log10 scale with a flat SD; floor not applied")
+        continue
     mask_cn = obs.obgnme == cn
     if not mask_cn.any():
         print(f"SD floor: no observations in group {cn}, skipped")
@@ -857,7 +865,11 @@ for cn, _ in obs.groupby("obgnme"):
         """
         Assign weight value for observatons in the obsevation group name "streamflow_no_data".
         """
-        if SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES) and cn != "streamflow_nodata":
+        if (
+            SF_LOG_PREFIXES
+            and cn.startswith(SF_LOG_PREFIXES)
+            and cn != "streamflow_nodata"
+        ):
             # Log-transformed streamflow (log10(Q + c)): a residual is already a
             # relative error, so every observation in the group gets the same
             # weight, 1 / wt_percent (wt_percent is an SD in log10 units). No flow
@@ -940,6 +952,15 @@ for cn, _ in obs.groupby("obgnme"):
                     f"Observation weights {cn, poi_group} range {min_val} to {max_val} for n={len(obs.loc[mask_cn_and_poi_group])}"
                 )
 
+    elif cn == "runoff_mon" and SF_LOG_PREFIXES and cn.startswith(SF_LOG_PREFIXES):
+        # HRU monthly runoff on log10(Q + c): one flat weight, 1 / wt_percent
+        # (wt_percent is an SD in log10 units); no flow floor is needed.
+        mask_cn = obs.obgnme == cn
+        obs.loc[mask_cn, "weight"] = 1.0 / obs_sdbnds.loc[cn, "wt_percent"]
+        print(
+            f"Observation weights {cn}: flat {1.0 / obs_sdbnds.loc[cn, 'wt_percent']:.4g} "
+            f"(log10 scale) for n={int(mask_cn.sum())}"
+        )
     elif cn == "runoff_mon":
         # HRU monthly runoff (cfs): relative weights, flat below the floor.
         # 1 / (wt_percent * max(obsval, floor)) -- same form as the streamflow groups.
@@ -1204,23 +1225,34 @@ from assist.pest import forcing_flags as ff
 
 _ff_path = ancillary_dir / ff.FLAGS_CSV
 if not _ff_path.is_file():
-    con.print(f"[yellow]{_ff_path.name} not found (notebook 01 has not run the test); "
-              "no driver/observation conflict days zero-weighted.[/yellow]")
+    con.print(
+        f"[yellow]{_ff_path.name} not found (notebook 01 has not run the test); "
+        "no driver/observation conflict days zero-weighted.[/yellow]"
+    )
 else:
     _ffl = pd.read_csv(_ff_path, dtype={"gage": str})
-    _excl = (_ffl.loc[_ffl["excluded"].astype(str).str.lower() == "true", "obsnme"]
-             if "excluded" in _ffl.columns else pd.Series(dtype=str))
+    _excl = (
+        _ffl.loc[_ffl["excluded"].astype(str).str.lower() == "true", "obsnme"]
+        if "excluded" in _ffl.columns
+        else pd.Series(dtype=str)
+    )
     _hit = obs.obsnme.isin(_excl)
     obs.loc[_hit, "weight"] = 0.0
     _missing = int((~_excl.isin(obs.obsnme)).sum())
     con.print(
         f"Driver/observation conflicts: {len(_ffl)} days flagged in notebook 01, "
         f"{len(_excl)} excluded; {int(_hit.sum())} daily targets set to weight 0"
-        + (f" ([red]{_missing} excluded names not found in this control file[/red]; "
-           "re-run notebook 01)" if _missing else "")
+        + (
+            f" ([red]{_missing} excluded names not found in this control file[/red]; "
+            "re-run notebook 01)"
+            if _missing
+            else ""
+        )
     )
     if _hit.any():
-        display(obs.loc[_hit].groupby("obgnme").size().rename("zero-weighted").to_frame())
+        display(
+            obs.loc[_hit].groupby("obgnme").size().rename("zero-weighted").to_frame()
+        )
 
 # %% [markdown]
 # #### Validate weights (check for negatives, NaN, inf)
@@ -1448,7 +1480,15 @@ pst.pestpp_options["ies_subset_size"] = 20
 pst.svd_data.maxsing = 250
 
 # %%
-assert len(pst.observation_data.loc[pst.observation_data.weight == 0]) > 0
+# Count of zero-weighted observations (information only). Before no-data
+# streamflow values were left out of allobs.dat there were always some (the
+# streamflow_nodata placeholders); now there are only the optional zero weights
+# (driver/observation conflicts, perm_snow SWE, runoff in gage areas), so zero
+# is a valid result.
+_zw = pst.observation_data.weight == 0
+print(f"zero-weighted observations: {int(_zw.sum())} of {len(_zw)}")
+if _zw.any():
+    print(pst.observation_data.loc[_zw].groupby("obgnme").size().to_string())
 
 # %%
 pst.parameter_data = pst.parameter_data[

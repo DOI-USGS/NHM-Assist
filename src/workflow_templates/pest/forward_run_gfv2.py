@@ -148,7 +148,7 @@ def _read_streamflow_use(ancillary_dir):
     cfg = pd.read_csv(p, dtype=str)
     for fam, val in zip(cfg["family"].str.strip(), cfg["use"].str.strip().str.lower()):
         if fam not in use:
-            raise ValueError(f"{p}: unknown streamflow family {fam!r}")
+            continue  # transform-only rows (mean_monthly, runoff) carry no switch
         if val not in ("true", "false"):
             raise ValueError(f"{p}: use for {fam!r} must be true or false, got {val!r}")
         use[fam] = val == "true"
@@ -331,13 +331,9 @@ if "hru_deplcrv" in params.parameters and "snarea_curve" in params.parameters:
 # Recompute it from this realization's carea_max, smidx_coef and soil_moist_max
 # so it stays consistent with them on every PEST++ run (each ensemble member and
 # each iteration gets its own smidx_exp), overwriting whatever value
-# parameters.json carries. The calculation follows the byHW method
-# (concatPARAM.f, Markstrom) and is the same as the
-# create_smidx_exp_param / 06_OHM_smidex_exp_param workflow:
 #
 #   smidx_max = 1.1 * soil_moist_max + 0.5 * ppt_max
 #   smidx_coef = 0.99 * carea_max   where smidx_coef >= carea_max
-#   smidx_exp  = log10(carea_max / smidx_coef) ** (1 / smidx_max)
 #
 # No clipping of smidx_exp is applied (the byHW clip to 1.0 is disabled there
 # too). carea_max and smidx_coef are floored at 0.0001 for the calculation
@@ -363,7 +359,6 @@ _carea_max = np.maximum(_carea_max, _SMIDX_FLOOR)
 _smidx_coef = np.maximum(_smidx_coef, _SMIDX_FLOOR)
 _smidx_coef = np.where(_smidx_coef >= _carea_max, 0.99 * _carea_max, _smidx_coef)
 _smidx_max = 1.1 * _soil_moist_max + 0.5 * _ppt_max
-_smidx_exp = np.log10(_carea_max / _smidx_coef) ** (1.0 / _smidx_max)
 
 # A NaN/Inf here would silently poison the realization; stop instead.
 assert np.all(np.isfinite(_smidx_exp)), (
@@ -748,7 +743,7 @@ USE_STREAMFLOW_MONTHLY = STREAMFLOW_USE["monthly"]
 # Families written as log10(Q + offset), keyed by observation-name family.
 _SF_LOG = _read_streamflow_log_offsets(rootdir / "ancillary")
 STREAMFLOW_LOG_OFFSET = {
-    {"daily": "streamflow_daily", "5day": "streamflow_5day", "monthly": "streamflow_mon"}[k]: v
+    {"daily": "streamflow_daily", "5day": "streamflow_5day", "monthly": "streamflow_mon",
     for k, v in _SF_LOG.items()
 }
 con.print(f"streamflow families on log10(Q + c): {STREAMFLOW_LOG_OFFSET or 'none'}")
@@ -1095,6 +1090,9 @@ hru_streamflow_out_rate = (hru_streamflow_out_monthly)/(24*60*60)
 # For pest++-ies bug fix
 threshold = 1.0e-5
 hru_streamflow_out_rate = hru_streamflow_out_rate.where(hru_streamflow_out_rate >= threshold, 0)
+# HRU runoff written as log10(Q + c) when notebook 01 wrote the targets that way
+if STREAMFLOW_LOG_OFFSET.get('runoff_mon') is not None:
+    hru_streamflow_out_rate = np.log10(hru_streamflow_out_rate.clip(min=0) + STREAMFLOW_LOG_OFFSET['runoff_mon'])
 
 # %%
 inds = [f'{i.year}_{i.month}:{j}' for i in hru_streamflow_out_rate.indexes['time'] for j in hru_streamflow_out_rate['nhm_id'].values]
