@@ -331,9 +331,19 @@ if "hru_deplcrv" in params.parameters and "snarea_curve" in params.parameters:
 # Recompute it from this realization's carea_max, smidx_coef and soil_moist_max
 # so it stays consistent with them on every PEST++ run (each ensemble member and
 # each iteration gets its own smidx_exp), overwriting whatever value
+# parameters.json carries. The calculation is the same as the
+# 06_OHM_smidex_exp_param workflow:
 #
 #   smidx_max = 1.1 * soil_moist_max + 0.5 * ppt_max
 #   smidx_coef = 0.99 * carea_max   where smidx_coef >= carea_max
+#   smidx_exp  = log10(carea_max / smidx_coef) / smidx_max
+#
+# This is PRMS-IV eq. 1-98 solved so the contributing area equals carea_max at
+# smidx_max. It replaces the byHW (concatPARAM.f, Markstrom) power form
+# log10(carea_max / smidx_coef) ** (1 / smidx_max), which is not the inverse of
+# eq. 1-98 and makes the contributing area reach carea_max at a much lower soil
+# moisture index. See "docs/design/specs/2026-12-20-smidx_exp-calculation-investigation.md"
+# in nhm-assist.
 #
 # No clipping of smidx_exp is applied (the byHW clip to 1.0 is disabled there
 # too). carea_max and smidx_coef are floored at 0.0001 for the calculation
@@ -359,6 +369,7 @@ _carea_max = np.maximum(_carea_max, _SMIDX_FLOOR)
 _smidx_coef = np.maximum(_smidx_coef, _SMIDX_FLOOR)
 _smidx_coef = np.where(_smidx_coef >= _carea_max, 0.99 * _carea_max, _smidx_coef)
 _smidx_max = 1.1 * _soil_moist_max + 0.5 * _ppt_max
+_smidx_exp = np.log10(_carea_max / _smidx_coef) / _smidx_max
 
 # A NaN/Inf here would silently poison the realization; stop instead.
 assert np.all(np.isfinite(_smidx_exp)), (
@@ -744,6 +755,7 @@ USE_STREAMFLOW_MONTHLY = STREAMFLOW_USE["monthly"]
 _SF_LOG = _read_streamflow_log_offsets(rootdir / "ancillary")
 STREAMFLOW_LOG_OFFSET = {
     {"daily": "streamflow_daily", "5day": "streamflow_5day", "monthly": "streamflow_mon",
+     "mean_monthly": "streamflow_mean_mon", "runoff": "runoff_mon"}[k]: v
     for k, v in _SF_LOG.items()
 }
 con.print(f"streamflow families on log10(Q + c): {STREAMFLOW_LOG_OFFSET or 'none'}")
