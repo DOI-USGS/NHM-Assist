@@ -253,7 +253,20 @@ par_starting_vals = pd.DataFrame(columns=["parname", "parval1", "parubnd", "parl
 # %% [markdown]
 # ### Define adjustable parameters
 # These parameters will be estimated by PEST++ IES. The list follows the parameter
-# set used in the NHM v1.1 parameter estimation (Hay and others, 2023).
+# set used in the NHM v1.1 parameter estimation (Hay and others, 2023), with one
+# change (Dec 2026):
+#
+# - **`slowcoef_lin` added, `fastcoef_lin` dropped.** `fastcoef_lin` drains the
+#   preferential-flow reservoir, but `pref_flow_den` is 0 at every HRU, so that
+#   reservoir never receives water and calibrating `fastcoef_lin` had no effect.
+#   `slowcoef_lin` is the linear drainage rate of the gravity (slow interflow)
+#   reservoir, which carried the storm response in SandyRiver: on the 17 May 2025
+#   storm the soil was full, the rain went to the gravity reservoir, and its fixed
+#   `slowcoef_lin` (0.21-0.27 per day) released it 2-3 days ahead of the observed
+#   peak at 14138800 and 14139800, while PEST pushed `slowcoef_sq` to its lower
+#   bound of 0 trying to slow it. `slowcoef_lin` uses the Range method,
+#   0.005-0.5 per day, in the same localization group as `slowcoef_sq`.
+#   `pref_flow_den` stays 0 (not calibrated): it would add a faster pathway.
 
 # %% jupyter={"source_hidden": true}
 cal_par_list = [
@@ -261,7 +274,7 @@ cal_par_list = [
     "carea_max",
     "cecn_coef",
     "emis_noppt",
-    "fastcoef_lin",
+    # "fastcoef_lin",  # dropped: no effect while pref_flow_den = 0 (see above)
     "freeh2o_cap",
     "gwflow_coef",
     "hru_deplcrv",
@@ -271,6 +284,7 @@ cal_par_list = [
     "rad_trncf",
     "radmax",
     "rain_cbh_adj",
+    "slowcoef_lin",  # added: gravity-reservoir (slow interflow) drainage rate
     "slowcoef_sq",
     "smidx_coef",
     "snarea_thresh",
